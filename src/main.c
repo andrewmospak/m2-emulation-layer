@@ -1,0 +1,155 @@
+#include <CoreFoundation/CoreFoundation.h>
+// a64run: run arm64 (Apple silicon) macOS command-line programs on an Intel Mac.
+#include "a64.h"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <crt_externs.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+
+static void crash_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    CPU *c = cur_cpu;
+    fprintf(stderr, "\na64run: guest crashed (signal %d, fault address %p)\n", sig, si->si_addr);
+    if (c) {
+        Image *im = image_for_addr(c->pc - 4);
+        fprintf(stderr, "  guest pc=0x%llx", (unsigned long long)(c->pc - 4));
+        if (im) fprintf(stderr, " (image offset 0x%llx)", (unsigned long long)(c->pc - 4 - im->header));
+        fprintf(stderr, " lr=0x%llx sp=0x%llx\n", (unsigned long long)c->x[30], (unsigned long long)c->sp);
+        Dl_info di;
+        if (!im && dladdr((void *)c->pc, &di) && di.dli_sname) fprintf(stderr, "  inside native function %s (%s)\n", di.dli_sname, di.dli_fname);
+        Image *lim = image_for_addr(c->x[30]);
+        if (lim) fprintf(stderr, "  called from guest image offset 0x%llx\n", (unsigned long long)(c->x[30] - 4 - lim->header));
+        for (int i = 0; i < 31; i += 4)
+            fprintf(stderr, "  x%-2d=%016llx x%-2d=%016llx x%-2d=%016llx x%-2d=%016llx\n",
+                    i, (unsigned long long)c->x[i], i + 1, (unsigned long long)c->x[i + 1],
+                    i + 2, (unsigned long long)c->x[i + 2], i + 3, (unsigned long long)(i + 3 < 31 ? c->x[i + 3] : 0));
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+// Given a .app bundle, find Contents/MacOS/<executable>.
+static const char *resolve_target(const char *arg, char *out, size_t outlen) {
+    struct stat st;
+    size_t n = strlen(arg);
+    if (stat(arg, &st) == 0 && S_ISDIR(st.st_mode)) {
+        char base[PATH_MAX]; strncpy(base, arg, sizeof base - 1); base[sizeof base - 1] = 0;
+        if (n && base[n - 1] == '/') base[n - 1] = 0;
+        const char *slash = strrchr(base, '/');
+        const char *name = slash ? slash + 1 : base;
+        char stem[PATH_MAX]; strncpy(stem, name, sizeof stem - 1); stem[sizeof stem - 1] = 0;
+        char *dot = strstr(stem, ".app"); if (dot) *dot = 0;
+        // Info.plist's CFBundleExecutable names the binary
+        char plist[PATH_MAX + 32]; snprintf(plist, sizeof plist, "%s/Contents/Info.plist", base);
+        CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)plist, strlen(plist), false);
+        CFDataRef d = NULL;
+        if (u) { CFReadStreamRef rs = CFReadStreamCreateWithFile(NULL, u); if (rs && CFReadStreamOpen(rs)) {
+            CFMutableDataRef md = CFDataCreateMutable(NULL, 0); UInt8 buf[4096]; CFIndex k;
+            while ((k = CFReadStreamRead(rs, buf, sizeof buf)) > 0) CFDataAppendBytes(md, buf, k);
+            d = md; CFReadStreamClose(rs); }
+            if (rs) CFRelease(rs); CFRelease(u); }
+        if (d) {
+            CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, d, 0, NULL, NULL);
+            if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+                CFStringRef exe = CFDictionaryGetValue(pl, CFSTR("CFBundleExecutable"));
+                char e[PATH_MAX];
+                if (exe && CFGetTypeID(exe) == CFStringGetTypeID() && CFStringGetCString(exe, e, sizeof e, kCFStringEncodingUTF8)) {
+                    snprintf(out, outlen, "%s/Contents/MacOS/%s", base, e);
+                    if (access(out, X_OK) == 0) { CFRelease(pl); CFRelease(d); return out; }
+                }
+            }
+            if (pl) CFRelease(pl); CFRelease(d);
+        }
+        snprintf(out, outlen, "%s/Contents/MacOS/%s", base, stem);
+        if (access(out, X_OK) == 0) return out;
+        fprintf(stderr, "a64run: could not find the executable inside %s\n", arg);
+        exit(127);
+    }
+    if (!realpath(arg, out)) { fprintf(stderr, "a64run: %s: not found\n", arg); exit(127); }
+    return out;
+}
+
+int main(int argc, char **argv, char **envp) {
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
+        fprintf(stderr,
+                "usage: a64run <arm64 program or App.app> [args...]\n"
+                "  A64RUN_LOG=1    log calls into native libraries\n"
+                "  A64RUN_TRACE=1  trace every guest instruction (very slow)\n"
+                "  A64RUN_JDK_DIR  where to look for native x86_64 Java homes (default ~/.a64run/jdk)\n");
+        return 2;
+    }
+    g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
+    g_trace = getenv("A64RUN_TRACE") != NULL;
+
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    stack_t ss; ss.ss_sp = malloc(1 << 16); ss.ss_size = 1 << 16; ss.ss_flags = 0; sigaltstack(&ss, NULL);
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL); sigaction(SIGILL, &sa, NULL);
+
+    char path[PATH_MAX];
+    resolve_target(argv[1], path, sizeof path);
+
+    // Where this a64run lives, for starting arm64 children under it (exec.c).
+    // The guest's _NSGetExecutablePath reports the guest program instead.
+    {
+        char self[PATH_MAX], selfreal[PATH_MAX]; uint32_t sz = sizeof self;
+        if (_NSGetExecutablePath(self, &sz) == 0 && realpath(self, selfreal)) exec_set_self(selfreal);
+    }
+    // A parent a64run that started us for a guest exec passes the argv[0] the
+    // guest asked for; it is not part of the guest's environment.
+    static char argv0_buf[PATH_MAX];
+    const char *argv0 = NULL;
+    if (getenv("A64RUN_ARGV0")) {
+        snprintf(argv0_buf, sizeof argv0_buf, "%s", getenv("A64RUN_ARGV0"));
+        argv0 = argv0_buf;
+        unsetenv("A64RUN_ARGV0");
+    }
+
+    // arm64 C++ runtime (libc++, libc++abi, libunwind) built from LLVM: ../runtime/lib next to the binary
+    const char *rt = getenv("A64RUN_RUNTIME");
+    if (rt) snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", rt);
+    else {
+        char self[PATH_MAX], selfreal[PATH_MAX]; uint32_t sz = sizeof self;
+        if (_NSGetExecutablePath(self, &sz) == 0 && realpath(self, selfreal)) {
+            char *sl = strrchr(selfreal, '/'); if (sl) *sl = 0;
+            const char *tries[] = { "/../runtime/lib", "/../lib/a64run", "/runtime/lib" };
+            for (int i = 0; i < 3; i++) {
+                char cand[PATH_MAX + 32], r2[PATH_MAX]; snprintf(cand, sizeof cand, "%s%s", selfreal, tries[i]);
+                if (realpath(cand, r2)) { snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", r2); break; }
+            }
+        }
+    }
+
+    bridge_init();
+    CPU *c = cpu_new(8 << 20);
+    cur_cpu = c;
+    Image *im = macho_load(path, NULL);
+    if (!im->entry) { fprintf(stderr, "a64run: %s has no entry point (is it a library?)\n", path); return 127; }
+
+    // Present the guest's argv to the host runtime (getprogname, _NSGetArgv, ...)
+    int gargc = argc - 1;
+    char **gargv = argv + 1;
+    gargv[0] = argv0 ? argv0_buf : path;
+    *_NSGetArgc() = gargc;
+    *_NSGetArgv() = gargv;
+    const char *prog = strrchr(gargv[0], '/'); setprogname(prog ? prog + 1 : gargv[0]);
+    envp = *_NSGetEnviron();   // A64RUN_ARGV0 may have been removed above
+    static char exe_path[PATH_MAX + 32];
+    snprintf(exe_path, sizeof exe_path, "executable_path=%s", path);
+    char *apple[] = { exe_path, NULL };
+
+    struct { uint64_t mh; int *argc; char ***argv; char ***envp; char **prog; } progvars =
+        { im->header, _NSGetArgc(), _NSGetArgv(), _NSGetEnviron(), _NSGetProgname() };
+
+    macho_run_initializers(im, c, gargc, gargv, envp, apple, &progvars);
+
+    GuestArgs a; memset(&a, 0, sizeof a);
+    a.i[0] = gargc; a.i[1] = (uint64_t)gargv; a.i[2] = (uint64_t)envp; a.i[3] = (uint64_t)apple;
+    guest_invoke(c, im->entry, &a);
+    exit((int)a.ret[0]);
+}

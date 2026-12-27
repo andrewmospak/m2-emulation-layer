@@ -1,0 +1,1274 @@
+// Bridge between guest (arm64) code and the host's native x86_64 libraries.
+//
+// Imports are bound straight to host function/data addresses. When guest code
+// jumps to an address outside guest code, the interpreter calls the host
+// function with the arm64 argument registers mapped onto the x86_64 SysV ABI.
+// Functions whose ABI differs (variadic functions, setjmp, ...) get handlers.
+// Guest function pointers passed to the host are wrapped in small native
+// stubs that re-enter the interpreter.
+#include "a64.h"
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
+#include <setjmp.h>
+#include <err.h>
+#include <syslog.h>
+#include <wchar.h>
+#include <xlocale.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <mach-o/dyld.h>
+#include <math.h>
+#include <fenv.h>
+
+__thread CPU *cur_cpu;
+uint64_t A64_MAGIC_RET;
+int g_trace, g_log_calls;
+
+extern void a64_cb_entry(void);
+static int guest_fn_takes_sret(uint64_t fn);
+
+// ---------------------------------------------------------------- address -> handler table
+typedef void (*special_fn)(CPU *c);
+typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; } Special;
+#define SPECIAL_CAP 8192
+static Special specials[SPECIAL_CAP];
+static uint8_t *fake_region; static uint64_t fake_next;
+
+static Special *special_slot(uint64_t addr, int create) {
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) >> 51;
+    for (int i = 0; i < SPECIAL_CAP; i++) {
+        Special *s = &specials[(h + i) & (SPECIAL_CAP - 1)];
+        if (s->addr == addr) return s;
+        if (!s->addr) { if (!create) return NULL; s->addr = addr; return s; }
+    }
+    return NULL;
+}
+
+static uint64_t fake_addr(void) { uint64_t a = (uint64_t)fake_region + fake_next; fake_next += 16; return a; }
+
+static void missing_symbol(CPU *c) {
+    Special *s = special_slot(c->pc, 0);
+    fprintf(stderr, "a64run: guest called %s, which the host system does not provide\n", s && s->name ? s->name : "an unknown function");
+    exit(127);
+}
+
+// ---------------------------------------------------------------- calls into the guest
+// Every host->guest call is a nesting level with its own cpu_run. A guest longjmp
+// whose target frame belongs to an outer level (out of a qsort comparator, a
+// signal handler, ...) jumps natively back to that level's guest_invoke, which
+// discards the native frames in between (as a native longjmp would) and resumes
+// the guest at the setjmp point.
+#define JB_WORDS 21            // x19-x30, sp, d8-d15
+#define JB_MASK  21            // saved signal mask
+#define JB_FLAG  22            // JB_SAVED if the mask is to be restored
+#define JB_SAVED 0x6d61736bull
+typedef struct Level {
+    jmp_buf jb;
+    CPU *c;
+    uint64_t entry_sp;         // guest frames of this level lie below this
+    struct Level *prev;
+    uint64_t lj[JB_WORDS]; int ljval;
+} Level;
+static __thread Level *cur_level;
+
+static void apply_longjmp(CPU *c, const uint64_t *buf, int v) {
+    for (int i = 0; i < 12; i++) c->x[19 + i] = buf[i];
+    c->sp = buf[12];
+    for (int i = 0; i < 8; i++) { c->vr[8 + i].d[0] = buf[13 + i]; c->vr[8 + i].d[1] = 0; }
+    c->x[0] = (uint32_t)(v ? v : 1);
+    c->excl_addr = 0;
+}
+
+void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
+    CPU saved = *c;
+    uint64_t sp = (c->sp - 256) & ~15ull;
+    if (a->nstk) { sp -= (uint64_t)((a->nstk * 8 + 15) & ~15); memcpy((void *)sp, a->stk, a->nstk * 8); }
+    c->sp = sp;
+    for (int i = 0; i < 8; i++) { c->x[i] = a->i[i]; c->vr[i].d[0] = a->f[i]; c->vr[i].d[1] = 0; }
+    c->x[8] = a->x8;
+    c->x[30] = A64_MAGIC_RET;
+    c->pc = fn;
+    CPU *prev = cur_cpu; cur_cpu = c;
+    Level lv; lv.c = c; lv.entry_sp = sp; lv.prev = cur_level;
+    cur_level = &lv;
+    if (_setjmp(lv.jb)) {      // a guest longjmp from a deeper level landed here
+        cur_cpu = c; cur_level = &lv;
+        apply_longjmp(c, lv.lj, lv.ljval);
+        c->pc = c->x[30];
+    }
+    cpu_run(c);
+    cur_level = lv.prev;
+    cur_cpu = prev;
+    a->ret[0] = c->x[0]; a->ret[1] = c->x[1];
+    for (int i = 0; i < 4; i++) a->fret[i] = c->vr[i].d[0];
+    // keep callee-visible memory effects, restore register state. FPSR is thread state, not a
+    // register the callee saves: what the guest code did to its flags stays (as the host MXCSR does).
+    uint32_t fpsr = c->fpsr;
+    *c = saved;
+    c->fpsr = fpsr;
+}
+
+uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    GuestArgs a; memset(&a, 0, sizeof a);
+    a.i[0] = a0; a.i[1] = a1; a.i[2] = a2; a.i[3] = a3;
+    CPU *c = cur_cpu ? cur_cpu : (cur_cpu = cpu_new(8 << 20));
+    guest_invoke(c, fn, &a);
+    return a.ret[0];
+}
+
+// called from a64_cb_entry: frame = ints[6], xmm[8], stack[8]
+void a64_callback(uint64_t gaddr, uint64_t *frame) {
+    CPU *c = cur_cpu;
+    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    GuestArgs a; memset(&a, 0, sizeof a);
+    // native ints arrive in frame[0..5], then caller stack words frame[14..21]
+    uint64_t ints[14]; for (int i = 0; i < 6; i++) ints[i] = frame[i]; for (int i = 0; i < 8; i++) ints[6 + i] = frame[14 + i];
+    int k = 0, sret = guest_fn_takes_sret(gaddr);
+    if (sret) k = 1;
+    uint64_t sret_ptr = sret ? ints[0] : 0;
+    for (int i = 0; i < 8; i++) a.i[i] = ints[k + i];
+    for (int i = 0; i < 8; i++) a.f[i] = frame[6 + i];
+    for (int i = 0; i < 5 - k; i++) a.stk[i] = ints[k + 8 + i];
+    a.nstk = 5 - k;
+    a.x8 = sret_ptr;
+    int saved_errno = errno;
+    guest_invoke(c, gaddr, &a);
+    (void)saved_errno;
+    frame[0] = sret ? sret_ptr : a.ret[0]; frame[1] = a.ret[1]; frame[6] = a.fret[0]; frame[7] = a.fret[1];
+}
+
+// native stubs that jump into a64_cb_entry with the guest address in r11
+static uint8_t *stub_region; static size_t stub_used;
+static pthread_mutex_t stub_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { uint64_t g, h; } StubEnt;
+#define STUB_CAP 16384
+static StubEnt stubs[STUB_CAP];
+
+uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr) {
+    pthread_mutex_lock(&stub_lock);
+    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> 50;
+    StubEnt *e = NULL;
+    for (int i = 0; i < STUB_CAP; i++) {
+        e = &stubs[(h + i) & (STUB_CAP - 1)];
+        if (e->g == gaddr || !e->g) break;
+    }
+    if (e->g != gaddr) {
+        uint8_t *p = stub_region + stub_used; stub_used += 32;
+        uint64_t entry = (uint64_t)a64_cb_entry;
+        p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gaddr, 8);  // movabs r11, gaddr
+        p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &entry, 8); // movabs rax, entry
+        p[20] = 0xFF; p[21] = 0xE0;                            // jmp rax
+        e->g = gaddr; e->h = (uint64_t)p;
+    }
+    uint64_t r = e->h;
+    pthread_mutex_unlock(&stub_lock);
+    return r;
+}
+
+uint64_t abi_guest_for_stub(uint64_t h);
+static uint64_t guest_for_any_stub(uint64_t h) {
+    if (stub_region && h >= (uint64_t)stub_region && h < (uint64_t)stub_region + stub_used) { uint64_t g; memcpy(&g, (void *)(h + 2), 8); return g; }
+    return abi_guest_for_stub(h);
+}
+
+// Blocks: a guest block passed to native code has an arm64 invoke pointer (and
+// maybe copy/dispose helpers). Swap them for native stubs, in place.
+struct gblock_desc { uint64_t reserved, size, copy, dispose; };
+struct gblock { uint64_t isa; int32_t flags, reserved; uint64_t invoke; struct gblock_desc *desc; };
+#define BLK_HAS_COPY (1 << 25)
+#define BLK_HAS_SIG  (1 << 30)
+static uint64_t blk_isa[3];
+static void make_writable(void *p, size_t n) {
+    uint64_t pg = (uint64_t)p & ~0x3fffull; mprotect((void *)pg, ((uint64_t)p + n - pg + 0x3fff) & ~0x3fffull, PROT_READ | PROT_WRITE);
+}
+static int maybe_block(uint64_t v) {
+    CPU *c = cur_cpu;
+    int on_stack = c && v >= c->stack_lo && v <= c->stack_hi - 32;
+    if (!on_stack && !image_for_addr(v)) return 0;
+    if (v & 7) return 0;
+    struct gblock *b = (struct gblock *)v;
+    if (!blk_isa[0]) {
+        blk_isa[0] = (uint64_t)dlsym(RTLD_DEFAULT, "_NSConcreteStackBlock");
+        blk_isa[1] = (uint64_t)dlsym(RTLD_DEFAULT, "_NSConcreteGlobalBlock");
+        blk_isa[2] = (uint64_t)dlsym(RTLD_DEFAULT, "_NSConcreteMallocBlock");
+    }
+    if (!b->isa || (b->isa != blk_isa[0] && b->isa != blk_isa[1] && b->isa != blk_isa[2])) return 0;
+    if (!is_guest_text(b->invoke)) return 1;
+    const char *sig = NULL;
+    struct gblock_desc *d = b->desc;
+    if (d) {
+        uint64_t *after = (uint64_t *)(d + 1) - ((b->flags & BLK_HAS_COPY) ? 0 : 2);
+        if (b->flags & BLK_HAS_SIG) sig = (const char *)after[0];
+        if ((b->flags & BLK_HAS_COPY) && (is_guest_text(d->copy) || is_guest_text(d->dispose))) {
+            make_writable(&d->copy, 16);
+            if (is_guest_text(d->copy)) d->copy = bridge_host_ptr_for_guest_fn(d->copy);
+            if (is_guest_text(d->dispose)) d->dispose = bridge_host_ptr_for_guest_fn(d->dispose);
+        }
+    }
+    Sig *sg = sig ? sig_parse(sig) : NULL;
+    uint64_t stub = sg && abi_needs_marshal(sg) ? abi_host_stub(b->invoke, sg) : bridge_host_ptr_for_guest_fn(b->invoke);
+    if (!on_stack) make_writable(&b->invoke, 8);
+    b->invoke = stub;
+    return 1;
+}
+static uint64_t host_call_ints_fwd(void *fn, const uint64_t *args, int n);
+// __block variables with object/block type carry keep/destroy helpers that native
+// _Block_byref_copy calls directly.
+static void fix_byref(uint64_t v) {
+    if (!v || (v & 7)) return;
+    struct { uint64_t isa, forwarding; int32_t flags; uint32_t size; uint64_t keep, destroy; } *b = (void *)v;
+    if (!(b->flags & (1 << 25))) return;
+    if (is_guest_text(b->keep)) b->keep = bridge_host_ptr_for_guest_fn(b->keep);
+    if (is_guest_text(b->destroy)) b->destroy = bridge_host_ptr_for_guest_fn(b->destroy);
+}
+static void h_Block_object_assign(CPU *c) {
+    int flags = (int)c->x[2];
+    if (flags & 8) fix_byref(c->x[1]);             // BLOCK_FIELD_IS_BYREF
+    else if ((flags & 7) == 7) maybe_block(c->x[1]); // BLOCK_FIELD_IS_BLOCK
+    static void (*fn)(void *, const void *, int);
+    if (!fn) fn = dlsym(RTLD_DEFAULT, "_Block_object_assign");
+    uint64_t args[3] = { c->x[0], c->x[1], c->x[2] };
+    host_call_ints_fwd((void *)fn, args, 3);
+}
+
+uint64_t bridge_prepare_ptr(uint64_t v) {
+    if (is_guest_text(v)) return bridge_host_ptr_for_guest_fn(v);
+    maybe_block(v);
+    return v;
+}
+#define conv_arg bridge_prepare_ptr
+
+// ---------------------------------------------------------------- indirect-result (sret) detection
+// arm64 passes the address for a large returned value in x8; x86_64 passes it as
+// a hidden first argument. x8 is not otherwise an argument register, so if guest
+// code writes x8 right before a call without reading it, it is the sret pointer.
+// classify one instruction: returns 1 = writes x8, 2 = reads x8, 3 = control flow, 0 = neither
+static int x8_use(uint32_t in) {
+    uint32_t op0 = (in >> 25) & 0xf;
+    int Rd = in & 31, Rn = (in >> 5) & 31, Rm = (in >> 16) & 31, Ra = (in >> 10) & 31;
+    if (op0 == 0xa || op0 == 0xb) return 3;                    // branches & system
+    if (op0 == 0x8 || op0 == 0x9) {                            // data-processing immediate
+        int k = (in >> 23) & 7;
+        if (k >= 2 && Rn == 8 && !(k == 5)) return 2;          // MOVZ/MOVN/MOVK (k=5) have no Rn
+        if (k == 5 && ((in >> 29) & 3) == 3 && Rd == 8) return 2; // MOVK reads Rd
+        if (k == 6 && ((in >> 29) & 3) == 1 && Rd == 8) return 2; // BFM reads Rd
+        if (k == 7 && (Rn == 8 || Rm == 8)) return 2;
+        return Rd == 8 ? 1 : 0;
+    }
+    if (op0 == 0x5 || op0 == 0xd) {                            // data-processing register
+        if (Rn == 8 || Rm == 8) return 2;
+        if (((in >> 24) & 0x1f) == 0x1b && Ra == 8) return 2;  // 3-source
+        return Rd == 8 ? 1 : 0;
+    }
+    if (op0 == 0x7 || op0 == 0xf) {                            // FP/SIMD data processing
+        if ((in & 0x7f200000) == 0x1e200000 && ((in >> 10) & 0x3f) == 0) { // FP<->GPR
+            int opc = (in >> 16) & 7;
+            if (opc == 2 || opc == 3 || opc == 7) return Rn == 8 ? 2 : 0;
+            return Rd == 8 ? 1 : 0;
+        }
+        return 0;
+    }
+    // loads and stores
+    int V = (in >> 26) & 1;
+    int base = Rn;
+    if (((in >> 27) & 7) == 3 && ((in >> 24) & 3) == 0) return (!V && Rd == 8) ? 1 : 0; // literal load
+    if (base == 8) return 2;
+    int isload;
+    if (((in >> 27) & 7) == 5) {                               // pair
+        isload = (in >> 22) & 1;
+        if (!V && (Rd == 8 || Ra == 8)) return isload ? 1 : 2;
+        return 0;
+    }
+    if ((in & 0x3f000000) == 0x08000000) { if (Rd == 8 || Rm == 8 || Ra == 8) return 2; return 0; }
+    if (((in >> 27) & 7) == 7) {
+        if (!(in >> 24 & 1) && (in >> 21 & 1) && ((in >> 10) & 3) == 2 && Rm == 8) return 2; // register offset
+        if (!(in >> 24 & 1) && (in >> 21 & 1) && ((in >> 10) & 3) == 0) // LSE atomics (LDADD/SWP/...): Rs read, Rt written
+            return V ? 0 : Rm == 8 ? 2 : Rd == 8 ? 1 : 0;
+        isload = ((in >> 22) & 3) != 0;
+        if (!V && Rd == 8) return isload ? 1 : 2;
+        return 0;
+    }
+    return 0;
+}
+
+typedef struct { uint64_t key; int val; } SiteEnt;
+#define SITE_CAP 16384
+static SiteEnt sites[SITE_CAP];
+static pthread_mutex_t site_lock = PTHREAD_MUTEX_INITIALIZER;
+static int site_cache(uint64_t key, int val) { // val < 0: lookup
+    uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 50; int r = -1;
+    pthread_mutex_lock(&site_lock);
+    for (int i = 0; i < SITE_CAP; i++) {
+        SiteEnt *e = &sites[(h + i) & (SITE_CAP - 1)];
+        if (e->key == key) { if (val >= 0) e->val = val; r = e->val; break; }
+        if (!e->key) { if (val >= 0) { e->key = key; e->val = val; r = val; } break; }
+    }
+    pthread_mutex_unlock(&site_lock);
+    return r;
+}
+
+// Does the guest call that returns to `lr` pass an sret pointer in x8?
+static int call_site_has_sret(uint64_t lr) {
+    if (!is_guest_text(lr - 4)) return 0;
+    int r = site_cache(lr, -1); if (r >= 0) return r;
+    uint32_t call = *(uint32_t *)(lr - 4);
+    int is_call = (call >> 26) == 0x25 || (call & 0xfffffc1f) == 0xd63f0000;
+    if ((call & 0xfffffc1f) == 0xd63f0000 && ((call >> 5) & 31) == 8) is_call = 0; // blr x8: x8 is the target
+    r = 0;
+    if (is_call) {
+        uint64_t p = lr - 8;
+        for (int i = 0; i < 24 && is_guest_text(p); i++, p -= 4) {
+            int u = x8_use(*(uint32_t *)p);
+            if (u == 1) { r = 1; break; }
+            if (u) break;
+        }
+    }
+    site_cache(lr, r);
+    return r;
+}
+
+// Does this guest function expect an sret pointer in x8 (reads x8 before writing it)?
+static int guest_fn_takes_sret(uint64_t fn) {
+    int r = site_cache(fn | 1ull << 63, -1); if (r >= 0) return r;
+    r = 0;
+    uint64_t p = fn;
+    for (int i = 0; i < 48 && is_guest_text(p); i++, p += 4) {
+        uint32_t in = *(uint32_t *)p;
+        int u = x8_use(in);
+        if (u == 2) { r = 1; break; }
+        if (u == 1 || u == 3) {
+            // a BL (call) before any x8 use means x8 is not an argument; plain branches end the scan too
+            break;
+        }
+    }
+    site_cache(fn | 1ull << 63, r);
+    return r;
+}
+
+// ---------------------------------------------------------------- generic host call
+static uint64_t host_call_ints(void *fn, const uint64_t *args, int n);
+static uint64_t host_call_ints_fwd(void *fn, const uint64_t *args, int n) { return host_call_ints(fn, args, n); }
+static uint64_t host_call_ints(void *fn, const uint64_t *args, int n) {
+    HostCtx ctx; memset(&ctx, 0, sizeof ctx);
+    for (int i = 0; i < n && i < 6; i++) ctx.i[i] = args[i];
+    ctx.nstk = n > 6 ? n - 6 : 0;
+    if (ctx.nstk > 64) ctx.nstk = 64;
+    for (uint64_t i = 0; i < ctx.nstk; i++) ctx.stk[i] = args[6 + i];
+    a64_hostcall_safe(fn, &ctx);
+    return ctx.rax;
+}
+
+static int bridge_host_call_inner(CPU *c, uint64_t fn);
+int bridge_host_call(CPU *c, uint64_t fn) {
+    a64_fp_sync(c);
+    int r = bridge_host_call_inner(c, fn);
+    if (exc_take_pending(c)) return 1;
+    return r;
+}
+static int bridge_host_call_inner(CPU *c, uint64_t fn) {
+    uint64_t g = guest_for_any_stub(fn);
+    if (g) { c->pc = g; return 1; }      // our own stub around guest code: run it directly
+    Special *s = special_slot(fn, 0);
+    if (s && s->fn) { c->pc = fn; s->fn(c); return c->pc != fn; }
+    if (s && s->sig) {
+        if (g_log_calls) fprintf(stderr, "[a64run] -> %s (marshalled)\n", s->name ? s->name : "?");
+        abi_call_host(c, fn, s->sig, s->sig ? s->nfixed : -1); return 0;
+    }
+    uint64_t this_ptr = c->x[0];
+    if (g_log_calls) {
+        if (g_log_calls > 1) fprintf(stderr, "[a64run]    before: x0=%llx x19=%llx x20=%llx\n", (unsigned long long)c->x[0], (unsigned long long)c->x[19], (unsigned long long)c->x[20]);
+        Dl_info di; if (dladdr((void *)fn, &di) && di.dli_sname) fprintf(stderr, "[a64run] -> %s\n", di.dli_sname);
+        else fprintf(stderr, "[a64run] -> %p\n", (void *)fn);
+    }
+    HostCtx ctx;
+    uint64_t ints[24]; int ni = 0;
+    // C functions with struct results are described by the signature table; this
+    // heuristic only covers C++ (mangled) host functions returning classes by value.
+    if (s && s->cxx && call_site_has_sret(c->x[30])) ints[ni++] = c->x[8];
+    for (int i = 0; i < 8; i++) ints[ni++] = conv_arg(c->x[i]);
+    const uint64_t *gs = (const uint64_t *)c->sp;
+    for (int k = 0; k < 8; k++) ints[ni++] = gs[k];
+    for (int i = 0; i < 6; i++) ctx.i[i] = ints[i];
+    ctx.nstk = ni - 6;
+    for (int k = 0; k < ni - 6; k++) ctx.stk[k] = ints[6 + k];
+    for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
+    a64_hostcall_safe((void *)fn, &ctx);
+    if (g_log_calls > 1) fprintf(stderr, "[a64run]    (x0=%llx x1=%llx) = %llx  lr=%llx sp=%llx\n", (unsigned long long)ctx.i[0], (unsigned long long)ctx.i[1], (unsigned long long)ctx.rax, (unsigned long long)c->x[30], (unsigned long long)c->sp);
+    c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
+    if (s && s->ret_this) c->x[0] = this_ptr; // arm64 C++ ctors/dtors return this
+    memset(&c->vr[0], 0, 16); c->vr[0].d[0] = ctx.xmm0;
+    memset(&c->vr[1], 0, 16); c->vr[1].d[0] = ctx.xmm1;
+    return 0;
+}
+
+// ---------------------------------------------------------------- printf engine
+typedef struct { char *p; size_t n, cap; } Buf;
+static void bput(Buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2 + 64; b->p = realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+typedef struct { const uint64_t *p; } VA; // guest va_list: 8-byte slots
+static uint64_t va_next(VA *va) { return *va->p++; }
+
+static void bfmt(Buf *b, const char *spec, ...) {
+    char tmp[256]; va_list ap; va_start(ap, spec);
+    int n = vsnprintf(tmp, sizeof tmp, spec, ap); va_end(ap);
+    if (n < (int)sizeof tmp) { bput(b, tmp, n); return; }
+    char *big = malloc(n + 1); va_start(ap, spec); vsnprintf(big, n + 1, spec, ap); va_end(ap);
+    bput(b, big, n); free(big);
+}
+
+// Formats like the host's (FreeBSD-derived) vfprintf. Every Apple arm64 variadic
+// argument occupies one 8-byte slot, so positional arguments (%2$d, %1$*3$d) are
+// simply slot n-1. As in the host libc, a "%n$" conversion moves the running
+// argument index to n (later plain conversions continue from there), "*m$"
+// leaves it alone, and an unknown conversion character (including '%' after
+// flags or width, and 'm', which Darwin's printf does not implement) prints that
+// character with the given width and flags. allow_m: expand %m to strerror
+// (syslog semantics).
+static void guest_format_ex(Buf *out, const char *fmt, VA *va, int allow_m) {
+    int saved_errno = errno;
+    if (!out->p) { out->cap = 64; out->p = malloc(64); out->p[0] = 0; }
+    if (!fmt) { bput(out, "(null)", 6); return; }
+    const uint64_t *base = va->p;
+    int next = 0, maxused = 0;   // 0-based slot index of the next sequential argument
+#define NEXTARG() (next >= maxused ? (maxused = next + 1) : 0, base[next++])
+#define ARGAT(k) ((k) > maxused ? (maxused = (k)) : 0, base[(k) - 1])
+    const char *p = fmt;
+    while (*p) {
+        if (*p != '%') { const char *q = strchr(p, '%'); size_t n = q ? (size_t)(q - p) : strlen(p); bput(out, p, n); p += n; continue; }
+        p++;
+        if (*p == '%') { bput(out, "%", 1); p++; continue; }
+        char spec[96]; int sl = 0; spec[sl++] = '%';
+        // %n$: positional argument
+        { const char *t = p; int n = 0; while (*t >= '0' && *t <= '9') n = n * 10 + (*t++ - '0');
+          if (*t == '$' && n > 0) { next = n - 1; p = t + 1; } }
+        for (;;) {
+            if (*p && strchr("-+ #0'", *p)) { if (sl < 40) spec[sl++] = *p; p++; continue; }
+            if (*p == '*') {
+                p++; const char *t = p; int n = 0; while (*t >= '0' && *t <= '9') n = n * 10 + (*t++ - '0');
+                int w;
+                if (*t == '$' && n > 0) { w = (int)ARGAT(n); p = t + 1; } else w = (int)NEXTARG();
+                if (w < 0) { if (sl < 40) spec[sl++] = '-'; w = w == INT32_MIN ? INT32_MAX : -w; }
+                sl += snprintf(spec + sl, 20, "%d", w);
+                continue;
+            }
+            if (*p >= '1' && *p <= '9') { while (*p >= '0' && *p <= '9') { if (sl < 60) spec[sl++] = *p; p++; } continue; }
+            break;
+        }
+        if (*p == '.') {
+            p++;
+            if (*p == '*') {
+                p++; const char *t = p; int n = 0; while (*t >= '0' && *t <= '9') n = n * 10 + (*t++ - '0');
+                int pr;
+                if (*t == '$' && n > 0) { pr = (int)ARGAT(n); p = t + 1; } else pr = (int)NEXTARG();
+                if (pr >= 0) sl += snprintf(spec + sl, 20, ".%d", pr);
+            } else { spec[sl++] = '.'; while (*p >= '0' && *p <= '9') { if (sl < 80) spec[sl++] = *p; p++; } }
+        }
+        int lm = 0; // 0 none, 1 hh, 2 h, 3 l, 4 ll/q/j/z/t, 5 L
+        for (;;) {
+            if (*p == 'h') { lm = lm == 2 ? 1 : 2; p++; }
+            else if (*p == 'l') { lm = lm == 3 ? 4 : 3; p++; }
+            else if (*p == 'q' || *p == 'j' || *p == 'z' || *p == 't') { lm = 4; p++; }
+            else if (*p == 'L') { lm = 5; p++; }
+            else break;
+        }
+        if (!*p) break;            // incomplete conversion at the end: dropped, as the host does
+        char conv = *p++;
+        switch (conv) {
+        case 'D': lm = 4; conv = 'd'; /* fallthrough */
+        case 'd': case 'i': {
+            int64_t v = (int64_t)NEXTARG();
+            if (lm == 1) v = (signed char)v; else if (lm == 2) v = (short)v; else if (lm == 0) v = (int)v;
+            spec[sl++] = 'l'; spec[sl++] = 'l'; spec[sl++] = conv; spec[sl] = 0;
+            bfmt(out, spec, (long long)v); break;
+        }
+        case 'O': case 'U': lm = 4; conv = conv == 'O' ? 'o' : 'u'; /* fallthrough */
+        case 'o': case 'u': case 'x': case 'X': {
+            uint64_t v = NEXTARG();
+            if (lm == 1) v = (unsigned char)v; else if (lm == 2) v = (unsigned short)v; else if (lm == 0) v = (unsigned)v;
+            spec[sl++] = 'l'; spec[sl++] = 'l'; spec[sl++] = conv; spec[sl] = 0;
+            bfmt(out, spec, (unsigned long long)v); break;
+        }
+        case 'C': lm = 3; /* fallthrough */
+        case 'c':
+            if (lm == 3) { spec[sl++] = 'l'; } spec[sl++] = 'c'; spec[sl] = 0;
+            bfmt(out, spec, (int)NEXTARG()); break;
+        case 'S': lm = 3; /* fallthrough */
+        case 's':
+            if (lm == 3) { spec[sl++] = 'l'; } spec[sl++] = 's'; spec[sl] = 0;
+            bfmt(out, spec, (void *)NEXTARG()); break;
+        case 'p': spec[sl++] = 'p'; spec[sl] = 0; bfmt(out, spec, (void *)NEXTARG()); break;
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+            uint64_t bits = NEXTARG(); double d; memcpy(&d, &bits, 8);   // long double is double on arm64
+            spec[sl++] = conv; spec[sl] = 0; bfmt(out, spec, d); break;
+        }
+        case 'n': {
+            void *ptr = (void *)NEXTARG();
+            if (lm == 1) *(signed char *)ptr = (signed char)out->n; else if (lm == 2) *(short *)ptr = (short)out->n;
+            else if (lm >= 3) *(long long *)ptr = (long long)out->n; else *(int *)ptr = (int)out->n;
+            break;
+        }
+        default:
+            if (conv == 'm' && allow_m) { spec[sl++] = 's'; spec[sl] = 0; bfmt(out, spec, strerror(saved_errno)); break; }
+            // the host prints the character itself, padded like %c
+            spec[sl++] = 'c'; spec[sl] = 0; bfmt(out, spec, (int)(unsigned char)conv); break;
+        }
+    }
+#undef NEXTARG
+#undef ARGAT
+    va->p = base + maxused;
+}
+static void guest_format(Buf *out, const char *fmt, VA *va) { guest_format_ex(out, fmt, va, 0); }
+
+static VA va_stack(CPU *c) { VA v = { (const uint64_t *)c->sp }; return v; }
+static VA va_ptr(uint64_t p) { VA v = { (const uint64_t *)p }; return v; }
+
+static uint64_t emit_snprintf(char *dst, size_t n, Buf *b) {
+    if (n) { size_t k = b->n < n - 1 ? b->n : n - 1; memcpy(dst, b->p ? b->p : "", k); dst[k] = 0; }
+    return b->n;
+}
+
+#define FMTX(c_, fmtreg, vaexpr) Buf b = {0}; VA va = vaexpr; guest_format(&b, (const char *)(c_)->x[fmtreg], &va)
+
+static void h_printf(CPU *c)   { FMTX(c, 0, va_stack(c)); fwrite(b.p, 1, b.n, stdout); c->x[0] = b.n; free(b.p); }
+static void h_vprintf(CPU *c)  { FMTX(c, 0, va_ptr(c->x[1])); fwrite(b.p, 1, b.n, stdout); c->x[0] = b.n; free(b.p); }
+static void h_fprintf(CPU *c)  { FMTX(c, 1, va_stack(c)); fwrite(b.p, 1, b.n, (FILE *)c->x[0]); c->x[0] = b.n; free(b.p); }
+static void h_vfprintf(CPU *c) { FMTX(c, 1, va_ptr(c->x[2])); fwrite(b.p, 1, b.n, (FILE *)c->x[0]); c->x[0] = b.n; free(b.p); }
+static void h_dprintf(CPU *c)  { FMTX(c, 1, va_stack(c)); c->x[0] = write((int)c->x[0], b.p, b.n); free(b.p); }
+static void h_vdprintf(CPU *c) { FMTX(c, 1, va_ptr(c->x[2])); c->x[0] = write((int)c->x[0], b.p, b.n); free(b.p); }
+static void h_sprintf(CPU *c)  { FMTX(c, 1, va_stack(c)); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_vsprintf(CPU *c) { FMTX(c, 1, va_ptr(c->x[2])); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_snprintf(CPU *c) { FMTX(c, 2, va_stack(c)); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+static void h_vsnprintf(CPU *c){ FMTX(c, 2, va_ptr(c->x[3])); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+static void h_asprintf(CPU *c) { FMTX(c, 1, va_stack(c)); *(char **)c->x[0] = b.p; c->x[0] = b.n; }
+static void h_vasprintf(CPU *c){ FMTX(c, 1, va_ptr(c->x[2])); *(char **)c->x[0] = b.p; c->x[0] = b.n; }
+static void h_sprintf_chk(CPU *c)  { FMTX(c, 3, va_stack(c)); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_vsprintf_chk(CPU *c) { FMTX(c, 3, va_ptr(c->x[4])); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_snprintf_chk(CPU *c) { FMTX(c, 4, va_stack(c)); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+static void h_vsnprintf_chk(CPU *c){ FMTX(c, 4, va_ptr(c->x[5])); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+// locale-taking variants (used heavily by libc++): the locale argument is ignored for formatting
+static void h_snprintf_l(CPU *c)  { FMTX(c, 3, va_stack(c)); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+static void h_vsnprintf_l(CPU *c) { FMTX(c, 3, va_ptr(c->x[4])); c->x[0] = emit_snprintf((char *)c->x[0], c->x[1], &b); free(b.p); }
+static void h_sprintf_l(CPU *c)   { FMTX(c, 2, va_stack(c)); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_vsprintf_l(CPU *c)  { FMTX(c, 2, va_ptr(c->x[3])); memcpy((void *)c->x[0], b.p, b.n + 1); c->x[0] = b.n; free(b.p); }
+static void h_asprintf_l(CPU *c)  { FMTX(c, 2, va_stack(c)); *(char **)c->x[0] = b.p; c->x[0] = b.n; }
+static void h_vasprintf_l(CPU *c) { FMTX(c, 2, va_ptr(c->x[3])); *(char **)c->x[0] = b.p; c->x[0] = b.n; }
+static void h_printf_l(CPU *c)    { FMTX(c, 1, va_stack(c)); fwrite(b.p, 1, b.n, stdout); c->x[0] = b.n; free(b.p); }
+static void h_vprintf_l(CPU *c)   { FMTX(c, 1, va_ptr(c->x[2])); fwrite(b.p, 1, b.n, stdout); c->x[0] = b.n; free(b.p); }
+static void h_fprintf_l(CPU *c)   { FMTX(c, 2, va_stack(c)); fwrite(b.p, 1, b.n, (FILE *)c->x[0]); c->x[0] = b.n; free(b.p); }
+static void h_vfprintf_l(CPU *c)  { FMTX(c, 2, va_ptr(c->x[3])); fwrite(b.p, 1, b.n, (FILE *)c->x[0]); c->x[0] = b.n; free(b.p); }
+
+static void h_syslog(CPU *c)   { Buf b = {0}; VA va = va_stack(c); guest_format_ex(&b, (const char *)c->x[1], &va, 1); syslog((int)c->x[0], "%s", b.p); free(b.p); }
+static void h_vsyslog(CPU *c)  { Buf b = {0}; VA va = va_ptr(c->x[2]); guest_format_ex(&b, (const char *)c->x[1], &va, 1); syslog((int)c->x[0], "%s", b.p); free(b.p); }
+
+static void h_err(CPU *c)   { int e = errno; if (!c->x[1]) { errno = e; err((int)c->x[0], NULL); } FMTX(c, 1, va_stack(c)); errno = e; err((int)c->x[0], "%s", b.p); }
+static void h_errx(CPU *c)  { if (!c->x[1]) errx((int)c->x[0], NULL); FMTX(c, 1, va_stack(c)); errx((int)c->x[0], "%s", b.p); }
+static void h_verr(CPU *c)  { int e = errno; if (!c->x[1]) { errno = e; err((int)c->x[0], NULL); } FMTX(c, 1, va_ptr(c->x[2])); errno = e; err((int)c->x[0], "%s", b.p); }
+static void h_verrx(CPU *c) { if (!c->x[1]) errx((int)c->x[0], NULL); FMTX(c, 1, va_ptr(c->x[2])); errx((int)c->x[0], "%s", b.p); }
+static void h_warn(CPU *c)  { int e = errno; if (!c->x[0]) { errno = e; warn(NULL); return; } FMTX(c, 0, va_stack(c)); errno = e; warn("%s", b.p); free(b.p); }
+static void h_warnx(CPU *c) { if (!c->x[0]) { warnx(NULL); return; } FMTX(c, 0, va_stack(c)); warnx("%s", b.p); free(b.p); }
+static void h_vwarn(CPU *c) { int e = errno; if (!c->x[0]) { errno = e; warn(NULL); return; } FMTX(c, 0, va_ptr(c->x[1])); errno = e; warn("%s", b.p); free(b.p); }
+static void h_vwarnx(CPU *c){ if (!c->x[0]) { warnx(NULL); return; } FMTX(c, 0, va_ptr(c->x[1])); warnx("%s", b.p); free(b.p); }
+
+// scanf family: every argument is a pointer, so collect them from the guest's
+// 8-byte slots and pass them on as integers (the v* variants call the plain
+// host function). arm64 long double is double: %Lf/%Le/%Lg/%La scan into a host
+// long double temporary that is stored back as a double. Narrow and wide
+// formats are parsed alike.
+#define SCAN_MAX 64
+typedef struct { double *g; long double t; } LDFix;
+static unsigned fmt_ch(const void *f, int wide, size_t i) { return wide ? (unsigned)((const wchar_t *)f)[i] : ((const unsigned char *)f)[i]; }
+static int ch_in(unsigned ch, const char *set) { return ch && ch < 128 && strchr(set, (int)ch); }
+static void do_scanf_ex(CPU *c, void *fn, int named, VA va, int wide) {
+    uint64_t args[6 + SCAN_MAX + 8]; int n = 0;
+    LDFix fix[SCAN_MAX]; int nfix = 0;
+    for (int i = 0; i < named; i++) args[n++] = c->x[i];
+    const void *f = (const void *)c->x[named - 1];
+    for (size_t i = 0; f && fmt_ch(f, wide, i); ) {
+        if (fmt_ch(f, wide, i++) != '%') continue;
+        if (fmt_ch(f, wide, i) == '%') { i++; continue; }
+        int suppress = 0, L = 0;
+        if (fmt_ch(f, wide, i) == '*') { suppress = 1; i++; }
+        for (unsigned ch; (ch = fmt_ch(f, wide, i)) && ((ch >= '0' && ch <= '9') || ch_in(ch, "hlLqjzt")); i++) if (ch == 'L') L = 1;
+        unsigned conv = fmt_ch(f, wide, i);
+        if (!conv) break;
+        i++;
+        if (conv == '[') {
+            if (fmt_ch(f, wide, i) == '^') i++;
+            if (fmt_ch(f, wide, i) == ']') i++;
+            while (fmt_ch(f, wide, i) && fmt_ch(f, wide, i) != ']') i++;
+            if (fmt_ch(f, wide, i)) i++;
+        }
+        if (suppress) continue;
+        if (n >= 6 + SCAN_MAX) break;
+        uint64_t ptr = va_next(&va);
+        if (L && ch_in(conv, "eEfFgGaA") && nfix < SCAN_MAX) {
+            LDFix *x = &fix[nfix++]; x->g = (double *)ptr; x->t = ptr ? *x->g : 0;
+            ptr = (uint64_t)&x->t;
+        }
+        args[n++] = ptr;
+    }
+    c->x[0] = host_call_ints(fn, args, n);
+    for (int i = 0; i < nfix; i++) if (fix[i].g) *fix[i].g = (double)fix[i].t;
+}
+static void do_scanf(CPU *c, void *fn, int named, VA va) { do_scanf_ex(c, fn, named, va, 0); }
+static void h_scanf(CPU *c)   { do_scanf(c, (void *)scanf, 1, va_stack(c)); }
+static void h_sscanf(CPU *c)  { do_scanf(c, (void *)sscanf, 2, va_stack(c)); }
+static void h_fscanf(CPU *c)  { do_scanf(c, (void *)fscanf, 2, va_stack(c)); }
+static void h_vscanf(CPU *c)  { do_scanf(c, (void *)scanf, 1, va_ptr(c->x[1])); }
+static void h_vsscanf(CPU *c) { do_scanf(c, (void *)sscanf, 2, va_ptr(c->x[2])); }
+static void h_vfscanf(CPU *c) { do_scanf(c, (void *)fscanf, 2, va_ptr(c->x[2])); }
+static void h_sscanf_l(CPU *c)  { do_scanf(c, (void *)sscanf_l, 3, va_stack(c)); }
+static void h_vsscanf_l(CPU *c) { do_scanf(c, (void *)sscanf_l, 3, va_ptr(c->x[3])); }
+static void h_fscanf_l(CPU *c)  { do_scanf(c, (void *)fscanf_l, 3, va_stack(c)); }
+static void h_vfscanf_l(CPU *c) { do_scanf(c, (void *)fscanf_l, 3, va_ptr(c->x[3])); }
+static void h_scanf_l(CPU *c)   { do_scanf(c, (void *)scanf_l, 2, va_stack(c)); }
+static void h_vscanf_l(CPU *c)  { do_scanf(c, (void *)scanf_l, 2, va_ptr(c->x[2])); }
+static void h_wscanf(CPU *c)    { do_scanf_ex(c, (void *)wscanf, 1, va_stack(c), 1); }
+static void h_swscanf(CPU *c)   { do_scanf_ex(c, (void *)swscanf, 2, va_stack(c), 1); }
+static void h_fwscanf(CPU *c)   { do_scanf_ex(c, (void *)fwscanf, 2, va_stack(c), 1); }
+static void h_vwscanf(CPU *c)   { do_scanf_ex(c, (void *)wscanf, 1, va_ptr(c->x[1]), 1); }
+static void h_vswscanf(CPU *c)  { do_scanf_ex(c, (void *)swscanf, 2, va_ptr(c->x[2]), 1); }
+static void h_vfwscanf(CPU *c)  { do_scanf_ex(c, (void *)fwscanf, 2, va_ptr(c->x[2]), 1); }
+static void h_wscanf_l(CPU *c)  { do_scanf_ex(c, (void *)wscanf_l, 2, va_stack(c), 1); }
+static void h_swscanf_l(CPU *c) { do_scanf_ex(c, (void *)swscanf_l, 3, va_stack(c), 1); }
+static void h_fwscanf_l(CPU *c) { do_scanf_ex(c, (void *)fwscanf_l, 3, va_stack(c), 1); }
+static void h_vwscanf_l(CPU *c) { do_scanf_ex(c, (void *)wscanf_l, 2, va_ptr(c->x[2]), 1); }
+static void h_vswscanf_l(CPU *c){ do_scanf_ex(c, (void *)swscanf_l, 3, va_ptr(c->x[3]), 1); }
+static void h_vfwscanf_l(CPU *c){ do_scanf_ex(c, (void *)fwscanf_l, 3, va_ptr(c->x[3]), 1); }
+
+// other variadic syscall wrappers: the optional argument lives on the guest stack
+static uint64_t stack_arg(CPU *c, int i) { return ((uint64_t *)c->sp)[i]; }
+static void h_open(CPU *c)   { c->x[0] = (uint64_t)(int64_t)open((const char *)c->x[0], (int)c->x[1], (int)stack_arg(c, 0)); }
+static void h_openat(CPU *c) { c->x[0] = (uint64_t)(int64_t)openat((int)c->x[0], (const char *)c->x[1], (int)c->x[2], (int)stack_arg(c, 0)); }
+static void h_fcntl(CPU *c)  { c->x[0] = (uint64_t)(int64_t)fcntl((int)c->x[0], (int)c->x[1], stack_arg(c, 0)); }
+static void h_ioctl(CPU *c)  { c->x[0] = (uint64_t)(int64_t)ioctl((int)c->x[0], (unsigned long)c->x[1], stack_arg(c, 0)); }
+
+static void exec_list(CPU *c, int mode) { // 0 execl, 1 execlp, 2 execle
+    const char *argv[256]; int n = 0;
+    argv[n++] = (const char *)c->x[1];
+    VA va = va_stack(c);
+    if (argv[0]) for (; n < 255;) { const char *a = (const char *)va_next(&va); argv[n++] = a; if (!a) break; }
+    argv[n] = NULL;
+    int r;
+    if (mode == 0) r = a64_execv((const char *)c->x[0], (char *const *)argv);
+    else if (mode == 1) r = a64_execvp((const char *)c->x[0], (char *const *)argv);
+    else r = a64_execve((const char *)c->x[0], (char *const *)argv, (char *const *)va_next(&va));
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_execl(CPU *c) { exec_list(c, 0); }
+static void h_execlp(CPU *c) { exec_list(c, 1); }
+static void h_execle(CPU *c) { exec_list(c, 2); }
+
+// setjmp/longjmp keep guest registers in the guest's jmp_buf (arm64 jmp_buf is
+// 24 words, sigjmp_buf one int more). Like Darwin: setjmp saves the signal mask
+// and longjmp restores it, _setjmp/_longjmp leave it alone, sigsetjmp saves it
+// if savemask is nonzero and siglongjmp then restores it.
+static void save_jmp(CPU *c, uint64_t *buf, int savemask) {
+    for (int i = 0; i < 12; i++) buf[i] = c->x[19 + i];
+    buf[12] = c->sp;
+    for (int i = 0; i < 8; i++) buf[13 + i] = c->vr[8 + i].d[0];
+    if (savemask) {
+        sigset_t m; pthread_sigmask(SIG_BLOCK, NULL, &m);
+        buf[JB_MASK] = 0; memcpy(&buf[JB_MASK], &m, sizeof m < 8 ? sizeof m : 8);
+        buf[JB_FLAG] = JB_SAVED;
+    } else buf[JB_FLAG] = 0;
+}
+static void h_setjmp(CPU *c)    { save_jmp(c, (uint64_t *)c->x[0], 1); c->x[0] = 0; }
+static void h__setjmp(CPU *c)   { save_jmp(c, (uint64_t *)c->x[0], 0); c->x[0] = 0; }
+static void h_sigsetjmp(CPU *c) { save_jmp(c, (uint64_t *)c->x[0], (int)c->x[1] != 0); c->x[0] = 0; }
+
+static void guest_longjmp(CPU *c, int restore_mask) {
+    uint64_t *buf = (uint64_t *)c->x[0]; int v = (int)c->x[1];
+    if (restore_mask && buf[JB_FLAG] == JB_SAVED) {
+        sigset_t m; memset(&m, 0, sizeof m); memcpy(&m, &buf[JB_MASK], sizeof m < 8 ? sizeof m : 8);
+        pthread_sigmask(SIG_SETMASK, &m, NULL);
+    }
+    // Which nesting level owns the target frame? The innermost one whose entry sp
+    // is at or above it. If that is not the current level, unwind natively to it.
+    uint64_t t = buf[12];
+    Level *own = NULL;
+    for (Level *l = cur_level; l; l = l->prev) if (l->c == c && t <= l->entry_sp) { own = l; break; }
+    if (own && own != cur_level) {
+        memcpy(own->lj, buf, sizeof own->lj); own->ljval = v;
+        _longjmp(own->jb, 1);
+    }
+    apply_longjmp(c, buf, v);  // same level: returns to the setjmp caller via x30
+}
+static void h_longjmp(CPU *c)    { guest_longjmp(c, 1); }
+static void h__longjmp(CPU *c)   { guest_longjmp(c, 0); }
+
+// Wide-character printf family: classify the variable arguments from the format
+// string, then place them in x86_64 GP/SSE registers (long double on the stack).
+// Classify the variable arguments of a wide format by argument position:
+// 0 = integer class, 1 = double, 2 = long double (a double on arm64, 80-bit on x86_64).
+// Handles %n$ / *m$ positional forms; arguments are numbered from 1.
+static int wide_classify(const wchar_t *f, signed char *cls, int max) {
+    int n = 0, seq = 0;
+    for (const wchar_t *p = f; *p; p++) {
+        if (*p != L'%') continue;
+        p++; if (*p == L'%') continue;
+        int pos = 0;
+        const wchar_t *q = p; int v = 0; while (*q >= L'0' && *q <= L'9') v = v * 10 + (*q++ - L'0');
+        if (*q == L'$' && v > 0) { pos = v; p = q + 1; }
+        int L = 0;
+        for (; *p && !wcschr(L"diouxXeEfFgGaAcspnCS", *p); p++) {
+            if (*p == L'*') {
+                const wchar_t *r = p + 1; int m = 0; while (*r >= L'0' && *r <= L'9') m = m * 10 + (*r++ - L'0');
+                int at = (*r == L'$' && m > 0) ? (p = r, m) : ++seq;
+                if (at <= max) { if (cls[at - 1] < 0) cls[at - 1] = 0; if (at > n) n = at; }
+            }
+            if (*p == L'L') L = 1;
+        }
+        if (!*p) break;
+        int at = pos ? pos : ++seq;
+        if (at > max) continue;
+        cls[at - 1] = wcschr(L"eEfFgGaA", *p) ? (L ? 2 : 1) : 0;
+        if (at > n) n = at;
+    }
+    for (int i = 0; i < n; i++) if (cls[i] < 0) cls[i] = 0;
+    return n;
+}
+
+static void wide_printf_call(CPU *c, int nfixed, int fmt_index, int from_valist) {
+    const wchar_t *f = (const wchar_t *)c->x[fmt_index];
+    const uint64_t *va = from_valist ? (const uint64_t *)c->x[nfixed] : (const uint64_t *)c->sp;
+    signed char cls[96]; memset(cls, -1, sizeof cls);
+    int n = wide_classify(f, cls, 96);
+    HostCtx ctx; memset(&ctx, 0, sizeof ctx);
+    int gi = 0, fi = 0, ns = 0;
+    for (int i = 0; i < nfixed; i++) ctx.i[gi++] = c->x[i];
+    if (from_valist) {
+        // vswprintf etc.: an x86 va_list whose overflow area holds the arguments in order
+        static __thread uint64_t area[200]; int na = 0;
+        for (int k = 0; k < n; k++) {
+            if (cls[k] == 2) { double d; memcpy(&d, va++, 8); long double ld = d; if (na & 1) na++; memcpy(&area[na], &ld, 16); na += 2; }
+            else area[na++] = *va++;
+        }
+        static __thread uint32_t xva[6];
+        xva[0] = 48; xva[1] = 176; uint64_t ap = (uint64_t)area; memcpy(&xva[2], &ap, 8); memset(&xva[4], 0, 8);
+        ctx.i[gi++] = (uint64_t)xva;
+    } else {
+        for (int k = 0; k < n; k++) {
+            uint64_t v = *va++;
+            if (cls[k] == 2) { double d; memcpy(&d, &v, 8); long double ld = d; if (ns & 1) ns++; if (ns < 62) { memcpy(&ctx.stk[ns], &ld, 16); ns += 2; } }
+            else if (cls[k] == 1) { if (fi < 8) ctx.f[fi++] = v; else if (ns < 64) ctx.stk[ns++] = v; }
+            else { if (gi < 6) ctx.i[gi++] = v; else if (ns < 64) ctx.stk[ns++] = v; }
+        }
+    }
+    ctx.nstk = ns;
+    a64_hostcall_safe((void *)c->pc, &ctx);
+    c->x[0] = ctx.rax;
+}
+static void h_wprintf(CPU *c)    { wide_printf_call(c, 1, 0, 0); }
+static void h_fwprintf(CPU *c)   { wide_printf_call(c, 2, 1, 0); }
+static void h_swprintf(CPU *c)   { wide_printf_call(c, 3, 2, 0); }
+static void h_vwprintf(CPU *c)   { wide_printf_call(c, 1, 0, 1); }
+static void h_vfwprintf(CPU *c)  { wide_printf_call(c, 2, 1, 1); }
+static void h_vswprintf(CPU *c)  { wide_printf_call(c, 3, 2, 1); }
+
+static void h_nop(CPU *c) { (void)c; } // ___chkstk_darwin: stack probe, nothing to do
+
+// thread-local variables: descriptor = { thunk, key, offset }
+static pthread_key_t tlv_keys[64]; static int tlv_key_made[64];
+static pthread_mutex_t tlv_lock = PTHREAD_MUTEX_INITIALIZER;
+static void h_tlv_bootstrap(CPU *c) {
+    uint64_t *desc = (uint64_t *)c->x[0];
+    Image *im = image_for_addr((uint64_t)desc);
+    int idx = 0; for (int i = 0; i < g_nimages; i++) if (g_images[i] == im) idx = i;
+    pthread_mutex_lock(&tlv_lock);
+    if (!tlv_key_made[idx]) { pthread_key_create(&tlv_keys[idx], free); tlv_key_made[idx] = 1; }
+    pthread_mutex_unlock(&tlv_lock);
+    uint8_t *blk = pthread_getspecific(tlv_keys[idx]);
+    if (!blk && im) {
+        blk = calloc(1, im->tlv_total_len + 16);
+        if (im->tlv_init_len) memcpy(blk, (void *)im->tlv_init, im->tlv_init_len);
+        pthread_setspecific(tlv_keys[idx], blk);
+    }
+    c->x[0] = (uint64_t)blk + desc[2];
+}
+
+static void h_NSGetExecutablePath(CPU *c) {
+    const char *p = g_images[0]->path; uint32_t *sz = (uint32_t *)c->x[1];
+    size_t n = strlen(p) + 1;
+    if (n > *sz) { *sz = (uint32_t)n; c->x[0] = (uint64_t)-1; return; }
+    memcpy((void *)c->x[0], p, n); c->x[0] = 0;
+}
+
+// libunwind (arm64, running as guest code) asks dyld where an image's unwind tables are
+static void h_dyld_find_unwind_sections(CPU *c) {
+    Image *im = image_for_code(c->x[0]);
+    uint64_t *info = (uint64_t *)c->x[1];
+    if (!im) { c->x[0] = 0; return; }
+    info[0] = im->header; info[1] = im->eh_frame; info[2] = im->eh_frame_len; info[3] = im->unwind_info; info[4] = im->unwind_info_len;
+    c->x[0] = 1;
+}
+
+// dladdr for guest addresses (used for diagnostics, backtraces, symbolication)
+static void h_dladdr(CPU *c) {
+    Image *im = image_for_addr(c->x[0]);
+    if (!im) { c->x[0] = (uint64_t)dladdr((void *)c->x[0], (Dl_info *)c->x[1]); return; }
+    Dl_info *di = (Dl_info *)c->x[1];
+    di->dli_fname = im->path; di->dli_fbase = (void *)im->header; di->dli_sname = NULL; di->dli_saddr = NULL;
+    c->x[0] = 1;
+}
+
+// sigaction/signal: the guest handler runs through a native stub. Queries for the
+// old handler report the guest's own function pointer (so comparisons work), and
+// a64run's internal crash handler shows as SIG_DFL. SA_SIGINFO handlers receive
+// (sig, siginfo_t *, ucontext_t *); siginfo_t has the same layout on both
+// architectures, but the ucontext (and its mcontext) is the x86_64 one: guest
+// code that inspects or edits machine registers through it will not work.
+static int is_own_code(uint64_t a) {
+    static void *self_base;
+    if (!self_base) { Dl_info di; if (dladdr((void *)bridge_init, &di)) self_base = di.dli_fbase; }
+    Dl_info di; return a && self_base && dladdr((void *)a, &di) && di.dli_fbase == self_base;
+}
+static uint64_t handler_to_host(uint64_t h) { return is_guest_text(h) ? bridge_host_ptr_for_guest_fn(h) : h; }
+static uint64_t handler_to_guest(uint64_t h) {
+    if (h == (uint64_t)SIG_DFL || h == (uint64_t)SIG_IGN || h == (uint64_t)SIG_HOLD || h == (uint64_t)SIG_ERR) return h;
+    uint64_t g = guest_for_any_stub(h);
+    if (g) return g;
+    return is_own_code(h) ? (uint64_t)SIG_DFL : h;
+}
+// Guest signal handlers are installed natively as sig_dispatch, which runs the guest
+// handler with the guest's own alternate signal stack (sigaltstack is emulated per
+// thread, so the host keeps its own) and an arm64 ucontext built from the guest CPU.
+// Writes the handler makes to that context are not applied: the signal can arrive in
+// the middle of an emulated instruction. (Go's async preemption therefore never
+// injects a call, which it tolerates; cooperative preemption still works.)
+typedef struct {                       // Darwin _STRUCT_MCONTEXT64 (arm64)
+    uint64_t far; uint32_t esr, exc;
+    uint64_t x[29], fp, lr, sp, pc; uint32_t cpsr, pad;
+    vreg_t v[32]; uint32_t fpsr, fpcr;
+} A64Mcontext;
+static uint64_t g_sig_guest[NSIG]; static int g_sig_flags[NSIG];
+static __thread stack_t g_altstack = { 0, 0, SS_DISABLE };
+static __thread int g_on_altstack;
+static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
+    int saved_errno = errno;
+    uint64_t gh = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
+    CPU *c = cur_cpu;
+    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    if (!gh) { errno = saved_errno; return; }
+    ucontext_t *huc = (ucontext_t *)uc_;
+    struct { ucontext_t uc; A64Mcontext mc; } f;
+    memset(&f, 0, sizeof f);
+    if (huc) f.uc = *huc;
+    f.uc.uc_mcsize = sizeof(A64Mcontext); f.uc.uc_mcontext = (void *)&f.mc;
+    for (int i = 0; i < 29; i++) f.mc.x[i] = c->x[i];
+    f.mc.fp = c->x[29]; f.mc.lr = c->x[30]; f.mc.sp = c->sp; f.mc.pc = c->pc;
+    f.mc.cpsr = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28);
+    for (int i = 0; i < 32; i++) f.mc.v[i] = c->vr[i];
+    uint32_t fpsr_saved = c->fpsr;   // FPSR: the collected flags plus those pending in the host FP state
+    if (huc && huc->uc_mcontext) {
+        uint16_t sw; memcpy(&sw, &huc->uc_mcontext->__fs.__fpu_fsw, sizeof sw);
+        f.mc.fpsr = a64_fpsr_at(c, huc->uc_mcontext->__fs.__fpu_mxcsr, sw);
+    } else f.mc.fpsr = a64_fpsr_get(c);
+    f.mc.fpcr = c->fpcr;
+    if (info) f.mc.far = (uint64_t)info->si_addr;
+    uint64_t sp_saved = c->sp;
+    int use_alt = (g_sig_flags[sig] & SA_ONSTACK) && !(g_altstack.ss_flags & SS_DISABLE) && !g_on_altstack;
+    if (use_alt) {
+        f.uc.uc_stack = g_altstack; f.uc.uc_onstack = 1;
+        // guest_invoke places the frame 256 bytes below c->sp
+        c->sp = ((uint64_t)g_altstack.ss_sp + g_altstack.ss_size) & ~15ull;
+        g_on_altstack = 1;
+    } else if (g_on_altstack) f.uc.uc_onstack = 1;
+    GuestArgs a; memset(&a, 0, sizeof a);
+    a.i[0] = (uint64_t)sig; a.i[1] = (uint64_t)info; a.i[2] = (uint64_t)&f.uc;
+    guest_invoke(c, gh, &a);
+    if (use_alt) g_on_altstack = 0;
+    c->sp = sp_saved;
+    c->fpsr = fpsr_saved;            // sigreturn restores FPSR (the host restores its MXCSR itself)
+    errno = saved_errno;
+}
+static void h_sigaltstack(CPU *c) {
+    const stack_t *in = (const stack_t *)c->x[0]; stack_t *out = (stack_t *)c->x[1];
+    stack_t old = g_altstack; if (g_on_altstack) old.ss_flags |= SS_ONSTACK;
+    if (in) {
+        if (g_on_altstack) { errno = EPERM; c->x[0] = (uint64_t)-1; return; }
+        if (!(in->ss_flags & SS_DISABLE) && in->ss_size < MINSIGSTKSZ) { errno = ENOMEM; c->x[0] = (uint64_t)-1; return; }
+        if (in->ss_flags & ~SS_DISABLE) { errno = EINVAL; c->x[0] = (uint64_t)-1; return; }
+        g_altstack = *in;
+    }
+    if (out) *out = old;
+    c->x[0] = 0;
+}
+static void h_sigaction(CPU *c) {
+    int sig = (int)c->x[0];
+    struct sigaction *in = (struct sigaction *)c->x[1], copy, old;
+    struct sigaction *outp = (struct sigaction *)c->x[2];
+    uint64_t prev_guest = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
+    int prev_flags = (sig > 0 && sig < NSIG) ? g_sig_flags[sig] : 0;
+    if (in) {
+        copy = *in;
+        uint64_t h = (uint64_t)copy.sa_handler;
+        if (sig > 0 && sig < NSIG && is_guest_text(h)) {
+            g_sig_guest[sig] = h; g_sig_flags[sig] = copy.sa_flags;
+            copy.sa_sigaction = sig_dispatch; copy.sa_flags |= SA_SIGINFO;
+        } else {
+            if (sig > 0 && sig < NSIG) g_sig_guest[sig] = 0;
+            copy.sa_handler = (void (*)(int))handler_to_host(h);
+        }
+    }
+    int r = sigaction(sig, in ? &copy : NULL, outp ? &old : NULL);
+    if (r != 0 && in && sig > 0 && sig < NSIG) { g_sig_guest[sig] = prev_guest; g_sig_flags[sig] = prev_flags; }
+    if (r == 0 && outp) {
+        uint64_t h = (uint64_t)old.sa_handler, g;
+        if (h == (uint64_t)sig_dispatch && prev_guest) { g = prev_guest; old.sa_flags = prev_flags; }
+        else {
+            g = handler_to_guest(h);
+            if (g == (uint64_t)SIG_DFL && h != g) { memset(&old, 0, sizeof old); }
+        }
+        old.sa_handler = (void (*)(int))g;
+        *outp = old;
+    }
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_signal(CPU *c) { // also bsd_signal: identical on Darwin (SA_RESTART semantics)
+    int sig = (int)c->x[0];
+    struct sigaction sa, old; memset(&sa, 0, sizeof sa);
+    sa.sa_handler = (void (*)(int))c->x[1]; sa.sa_flags = SA_RESTART;
+    uint64_t saved[3] = { c->x[0], c->x[1], c->x[2] };
+    c->x[0] = (uint64_t)sig; c->x[1] = (uint64_t)&sa; c->x[2] = (uint64_t)&old;
+    h_sigaction(c);
+    uint64_t r = c->x[0];
+    c->x[1] = saved[1]; c->x[2] = saved[2];
+    c->x[0] = r == 0 ? (uint64_t)old.sa_handler : (uint64_t)SIG_ERR;
+}
+
+// ---------------------------------------------------------------- long double helpers
+// nexttoward*(x, long double y): arm64 passes y as a double in d1; the x86_64
+// functions want an 80-bit long double on the stack.
+static void h_nexttoward(CPU *c)  { double x = c->vr[0].df[0], y = c->vr[1].df[0]; memset(&c->vr[0], 0, 16); c->vr[0].df[0] = nexttoward(x, (long double)y); }
+static void h_nexttowardf(CPU *c) { float x = c->vr[0].f[0]; double y = c->vr[1].df[0]; memset(&c->vr[0], 0, 16); c->vr[0].f[0] = nexttowardf(x, (long double)y); }
+
+// ---------------------------------------------------------------- floating-point environment
+// The interpreter does guest FP arithmetic with host SSE instructions, so the live rounding mode is
+// the host MXCSR's. The fe* functions work on that, translated to the arm64 encodings (FPCR[23:22]
+// rounding, FPSR[4:0] IOC DZC OFC UFC IXC, FPSR[7] IDC). The exception flags are read and written
+// only through a64_fpsr_get/a64_fpsr_set (simd.c), as `mrs fpsr`/`msr fpsr` do: flags raised by guest
+// FP instructions and by native code stay pending in MXCSR and the x87 status word until then.
+// Apple arm64 fenv_t is { u64 fpsr; u64 fpcr; }.
+#define A_INVALID 1
+#define A_DIVBYZERO 2
+#define A_OVERFLOW 4
+#define A_UNDERFLOW 8
+#define A_INEXACT 16
+#define A_FLUSHTOZERO 0x80
+#define A_ALL 0x9f
+#define A_RMASK 0x00C00000u
+#define A_FZ 0x01000000u
+typedef struct { uint64_t fpsr, fpcr; } a64_fenv_t;
+static const a64_fenv_t g_dfl_env = { 0, 0 }, g_dfl_nodenorm_env = { 0, A_FZ };
+static int x_round_from_a(uint32_t r) {
+    r &= A_RMASK; return r == 0x00400000u ? FE_UPWARD : r == 0x00800000u ? FE_DOWNWARD : r == 0x00C00000u ? FE_TOWARDZERO : FE_TONEAREST;
+}
+static uint32_t mxcsr_get(void) { uint32_t m; __asm__ volatile("stmxcsr %0" : "=m"(m)); return m; }
+static void mxcsr_set(uint32_t m) { __asm__ volatile("ldmxcsr %0" : : "m"(m)); }
+static int fe_flags(CPU *c) { return (int)(a64_fpsr_get(c) & A_ALL); }
+static void fe_sync(CPU *c) {   // CPU.fpcr rounding/FZ follow the host
+    // read SSE's MXCSR (what the interpreter computes with), not the x87 word the host fegetround reports
+    uint32_t m = mxcsr_get();
+    static const uint32_t a_rc[4] = { 0, 0x00800000u, 0x00400000u, 0x00C00000u }; // MXCSR RC: RN, RM(down), RP(up), RZ
+    c->fpcr = (c->fpcr & ~(A_RMASK | A_FZ)) | a_rc[(m >> 13) & 3] | ((m & 0x8000) ? A_FZ : 0);
+}
+static void fe_set_flags(CPU *c, int a) {   // set exactly the arm64 flags `a`
+    a64_fpsr_set(c, (a64_fpsr_get(c) & ~(uint32_t)A_ALL) | (uint32_t)(a & A_ALL));
+}
+static void fe_set_control(CPU *c, uint32_t fpcr) {
+    a64_fpsr_get(c);                       // collect flags raised under the old control first
+    fesetround(x_round_from_a(fpcr));
+    uint32_t m = mxcsr_get() & ~0x8040u;
+    if (fpcr & A_FZ) m |= 0x8040;          // flush-to-zero + denormals-are-zero
+    mxcsr_set(m);
+    c->fpcr = fpcr;
+}
+// The guest runs on a stack a64run allocated, not the host thread's: report that one for the
+// current thread (Go's cgo checks its sp lies within these bounds).
+static void h_pthread_get_stackaddr_np(CPU *c) {
+    if ((pthread_t)c->x[0] == pthread_self()) c->x[0] = c->stack_hi;
+    else c->x[0] = (uint64_t)pthread_get_stackaddr_np((pthread_t)c->x[0]);
+}
+static void h_pthread_get_stacksize_np(CPU *c) {
+    if ((pthread_t)c->x[0] == pthread_self()) c->x[0] = c->stack_hi - c->stack_lo;
+    else c->x[0] = pthread_get_stacksize_np((pthread_t)c->x[0]);
+}
+
+static void h_fegetround(CPU *c) { fe_sync(c); c->x[0] = c->fpcr & A_RMASK; }
+static void h_fesetround(CPU *c) {
+    uint32_t r = (uint32_t)c->x[0];
+    if (r & ~A_RMASK) { c->x[0] = (uint64_t)-1; return; }
+    fe_sync(c); fe_set_control(c, (c->fpcr & ~A_RMASK) | r); c->x[0] = 0;
+}
+static void h_fetestexcept(CPU *c) { c->x[0] = (uint32_t)(fe_flags(c) & (int)c->x[0]); }
+static void h_feclearexcept(CPU *c) {
+    int e = (int)c->x[0] & A_ALL;
+    fe_set_flags(c, fe_flags(c) & ~e); c->x[0] = 0;
+}
+static void h_feraiseexcept(CPU *c) {
+    int e = (int)c->x[0] & A_ALL;
+    fe_set_flags(c, fe_flags(c) | e); c->x[0] = 0;
+}
+static void h_fegetexceptflag(CPU *c) { *(uint16_t *)c->x[0] = (uint16_t)(fe_flags(c) & (int)c->x[1]); c->x[0] = 0; }
+static void h_fesetexceptflag(CPU *c) {
+    int e = (int)c->x[1] & A_ALL, v = *(const uint16_t *)c->x[0];
+    fe_set_flags(c, (fe_flags(c) & ~e) | (v & e)); c->x[0] = 0;
+}
+static const a64_fenv_t *fe_env_arg(uint64_t p) {
+    static uint64_t host_dfl, host_nodenorm;
+    if (!host_dfl) { host_dfl = (uint64_t)dlsym(RTLD_DEFAULT, "_FE_DFL_ENV"); host_nodenorm = (uint64_t)dlsym(RTLD_DEFAULT, "_FE_DFL_DISABLE_SSE_DENORMS_ENV"); }
+    if (p && p == host_dfl) return &g_dfl_env;          // in case the guest holds the host's object
+    if (p && p == host_nodenorm) return &g_dfl_nodenorm_env;
+    return (const a64_fenv_t *)p;
+}
+static void h_fegetenv(CPU *c) {
+    a64_fenv_t *e = (a64_fenv_t *)c->x[0];
+    fe_sync(c); e->fpsr = a64_fpsr_get(c); e->fpcr = c->fpcr; c->x[0] = 0;
+}
+static void h_fesetenv(CPU *c) {
+    const a64_fenv_t *e = fe_env_arg(c->x[0]);
+    a64_fenv_t v = *e;
+    fe_set_control(c, (uint32_t)v.fpcr);
+    a64_fpsr_set(c, (uint32_t)v.fpsr);
+    c->x[0] = 0;
+}
+static void h_feholdexcept(CPU *c) {
+    h_fegetenv(c);                          // x0 = 0 afterwards; the env pointer was read first
+    fe_set_flags(c, 0);                     // non-stop mode: arm64 traps are never enabled here
+    c->x[0] = 0;
+}
+static void h_feupdateenv(CPU *c) {
+    int raised = fe_flags(c);
+    h_fesetenv(c);
+    fe_set_flags(c, fe_flags(c) | raised);
+    c->x[0] = 0;
+}
+
+// ---------------------------------------------------------------- pthread cleanup handlers
+// pthread_cleanup_push/pop are macros that link a record (routine, arg) into
+// pthread_self()->__cleanup_stack; the host's pthread_exit (also reached from
+// cancellation) calls the routines natively. Swap guest routines for native
+// stubs before that can happen.
+static void fix_cleanup_stack(pthread_t t) {
+    if (!t) return;
+    struct __darwin_pthread_handler_rec *h = t->__cleanup_stack;
+    for (int n = 0; h && n < 4096; h = h->__next, n++)
+        if (is_guest_text((uint64_t)h->__routine)) h->__routine = (void (*)(void *))bridge_host_ptr_for_guest_fn((uint64_t)h->__routine);
+}
+static void h_pthread_exit(CPU *c) { fix_cleanup_stack(pthread_self()); pthread_exit((void *)c->x[0]); }
+static void h_pthread_testcancel(CPU *c) { (void)c; fix_cleanup_stack(pthread_self()); pthread_testcancel(); }
+static void h_pthread_cancel(CPU *c) {
+    pthread_t t = (pthread_t)c->x[0];
+    if (t == pthread_self()) fix_cleanup_stack(t);
+    else if (pthread_kill(t, 0) == 0) fix_cleanup_stack(t);   // best effort: handlers pushed so far
+    c->x[0] = (uint64_t)(int64_t)pthread_cancel(t);
+}
+
+// ---------------------------------------------------------------- symbol resolution
+static void h_dlsym(CPU *c);
+static struct { const char *name; special_fn fn; } special_names[] = {
+    {"printf", h_printf}, {"vprintf", h_vprintf}, {"fprintf", h_fprintf}, {"vfprintf", h_vfprintf},
+    {"dprintf", h_dprintf}, {"vdprintf", h_vdprintf}, {"sprintf", h_sprintf}, {"vsprintf", h_vsprintf},
+    {"snprintf", h_snprintf}, {"vsnprintf", h_vsnprintf}, {"asprintf", h_asprintf}, {"vasprintf", h_vasprintf},
+    {"__sprintf_chk", h_sprintf_chk}, {"__vsprintf_chk", h_vsprintf_chk}, {"__snprintf_chk", h_snprintf_chk},
+    {"__vsnprintf_chk", h_vsnprintf_chk}, {"syslog", h_syslog}, {"vsyslog", h_vsyslog},
+    {"err", h_err}, {"errx", h_errx}, {"verr", h_verr}, {"verrx", h_verrx},
+    {"warn", h_warn}, {"warnx", h_warnx}, {"vwarn", h_vwarn}, {"vwarnx", h_vwarnx},
+    {"scanf", h_scanf}, {"sscanf", h_sscanf}, {"fscanf", h_fscanf}, {"vscanf", h_vscanf}, {"vsscanf", h_vsscanf}, {"vfscanf", h_vfscanf},
+    {"snprintf_l", h_snprintf_l}, {"vsnprintf_l", h_vsnprintf_l}, {"sprintf_l", h_sprintf_l}, {"vsprintf_l", h_vsprintf_l},
+    {"asprintf_l", h_asprintf_l}, {"vasprintf_l", h_vasprintf_l}, {"printf_l", h_printf_l}, {"vprintf_l", h_vprintf_l},
+    {"fprintf_l", h_fprintf_l}, {"vfprintf_l", h_vfprintf_l},
+    {"sscanf_l", h_sscanf_l}, {"vsscanf_l", h_vsscanf_l}, {"fscanf_l", h_fscanf_l}, {"scanf_l", h_scanf_l},
+    {"vfscanf_l", h_vfscanf_l}, {"vscanf_l", h_vscanf_l},
+    {"wscanf", h_wscanf}, {"swscanf", h_swscanf}, {"fwscanf", h_fwscanf},
+    {"vwscanf", h_vwscanf}, {"vswscanf", h_vswscanf}, {"vfwscanf", h_vfwscanf},
+    {"wscanf_l", h_wscanf_l}, {"swscanf_l", h_swscanf_l}, {"fwscanf_l", h_fwscanf_l},
+    {"vwscanf_l", h_vwscanf_l}, {"vswscanf_l", h_vswscanf_l}, {"vfwscanf_l", h_vfwscanf_l},
+    {"open", h_open}, {"openat", h_openat}, {"fcntl", h_fcntl}, {"ioctl", h_ioctl},
+    {"execl", h_execl}, {"execlp", h_execlp}, {"execle", h_execle},
+    {"setjmp", h_setjmp}, {"_setjmp", h__setjmp}, {"sigsetjmp", h_sigsetjmp},
+    {"longjmp", h_longjmp}, {"_longjmp", h__longjmp}, {"siglongjmp", h_longjmp},
+    {"__chkstk_darwin", h_nop}, {"_tlv_bootstrap", h_tlv_bootstrap},
+    {"_NSGetExecutablePath", h_NSGetExecutablePath}, {"sigaction", h_sigaction}, {"sigaltstack", h_sigaltstack},
+    {"signal", h_signal}, {"bsd_signal", h_signal}, {"dlsym", h_dlsym},
+    {"nexttoward", h_nexttoward}, {"nexttowardf", h_nexttowardf},
+    {"pthread_get_stackaddr_np", h_pthread_get_stackaddr_np}, {"pthread_get_stacksize_np", h_pthread_get_stacksize_np},
+    {"fegetround", h_fegetround}, {"fesetround", h_fesetround}, {"fetestexcept", h_fetestexcept},
+    {"feclearexcept", h_feclearexcept}, {"feraiseexcept", h_feraiseexcept},
+    {"fegetexceptflag", h_fegetexceptflag}, {"fesetexceptflag", h_fesetexceptflag},
+    {"fegetenv", h_fegetenv}, {"fesetenv", h_fesetenv}, {"feholdexcept", h_feholdexcept}, {"feupdateenv", h_feupdateenv},
+    {"pthread_exit", h_pthread_exit}, {"pthread_testcancel", h_pthread_testcancel}, {"pthread_cancel", h_pthread_cancel},
+    {"_dyld_find_unwind_sections", h_dyld_find_unwind_sections}, {"dladdr", h_dladdr},
+    {"_Block_object_assign", h_Block_object_assign},
+    {"wprintf", h_wprintf}, {"fwprintf", h_fwprintf}, {"swprintf", h_swprintf},
+    {"vwprintf", h_vwprintf}, {"vfwprintf", h_vfwprintf}, {"vswprintf", h_vswprintf},
+};
+
+// long double is 64-bit on arm64 but 80-bit on x86_64: route to the double versions
+static const char *long_double_fns[] = {
+    "acosl","asinl","atanl","atan2l","cosl","sinl","tanl","acoshl","asinhl","atanhl","coshl","sinhl","tanhl",
+    "expl","exp2l","expm1l","logl","log10l","log2l","log1pl","powl","sqrtl","cbrtl","fabsl","floorl","ceill",
+    "roundl","truncl","fmodl","hypotl","frexpl","ldexpl","modfl","fmal","fmaxl","fminl","copysignl","nanl",
+    "rintl","nearbyintl","lroundl","llroundl","lrintl","llrintl","remainderl","remquol","scalbnl","scalblnl",
+    "logbl","ilogbl","erfl","erfcl","lgammal","tgammal","fdiml","nextafterl",
+    "cabsl","cargl","cimagl","creall","conjl","cprojl","cexpl","clogl","cpowl","csqrtl",
+    "csinl","ccosl","ctanl","casinl","cacosl","catanl","csinhl","ccoshl","ctanhl","casinhl","cacoshl","catanhl", NULL };
+static const char *long_double_alias[][2] = {
+    {"strtold", "strtod"}, {"strtold_l", "strtod_l"}, {"wcstold", "wcstod"}, {"wcstold_l", "wcstod_l"},
+    {"nexttowardl", "nextafter"}, {NULL, NULL} };
+
+static struct { const char *name; special_fn fn; } extra_specials[256]; static int n_extra;
+static void reg_special(const char *name, special_fn fn) { if (n_extra < 256) { extra_specials[n_extra].name = name; extra_specials[n_extra].fn = fn; n_extra++; } }
+static uint64_t special_by_name(const char *name) {
+    for (int i = 0; i < n_extra; i++) {
+        if (strcmp(extra_specials[i].name, name)) continue;
+        uint64_t a = (uint64_t)dlsym(RTLD_DEFAULT, name);
+        if (!a) a = fake_addr();
+        Special *s = special_slot(a, 1); s->fn = extra_specials[i].fn; s->name = extra_specials[i].name;
+        return a;
+    }
+    for (size_t i = 0; i < sizeof special_names / sizeof *special_names; i++) {
+        if (strcmp(special_names[i].name, name)) continue;
+        uint64_t a = (uint64_t)dlsym(RTLD_DEFAULT, name);
+        if (!a) a = fake_addr();
+        Special *s = special_slot(a, 1); s->fn = special_names[i].fn; s->name = special_names[i].name;
+        return a;
+    }
+    return 0;
+}
+
+static void *lib_handle(const char *libpath) {
+    if (!libpath) return NULL;
+    for (int i = 0; i < g_nimages; i++)
+        for (int k = 0; k < g_images[i]->ndylibs; k++)
+            if (g_images[i]->dylib_names[k] == libpath || !strcmp(g_images[i]->dylib_names[k], libpath)) return g_images[i]->dylib_handles[k];
+    return NULL;
+}
+
+// Itanium-mangled complete/base constructor or destructor (C1/C2/C3/D1/D2)?
+static int is_ctor_dtor(const char *name) {
+    if (strncmp(name, "_ZN", 3)) return 0;
+    for (const char *p = name + 3; p[0] && p[1] && p[2]; p++)
+        if ((p[0] == 'C' && p[1] >= '1' && p[1] <= '3') || (p[0] == 'D' && (p[1] == '1' || p[1] == '2')))
+            if ((p[2] == 'E' || p[2] == 'I' || p[2] == 'B') && (p[-1] < '0' || p[-1] > '9' || p - name > 3)) {
+                // must follow a complete source name: preceding char is a letter/digit/underscore ending an identifier
+                char q = p[-1];
+                if ((q >= 'a' && q <= 'z') || (q >= 'A' && q <= 'Z') || (q >= '0' && q <= '9') || q == '_' || q == 'E') return 1;
+            }
+    return 0;
+}
+
+// C signatures missing from the generated table (compiler runtime helpers)
+static const struct CSig extra_csigs[] = {
+    {"__mulsc3", "jfffff", -1}, {"__divsc3", "jfffff", -1},
+    {"__muldc3", "jddddd", -1}, {"__divdc3", "jddddd", -1},
+    {NULL, NULL, 0} };
+static const struct CSig *csig_lookup(const char *name) {
+    const struct CSig *cs = csig_find(name);
+    for (int i = 0; !cs && extra_csigs[i].name; i++) if (!strcmp(extra_csigs[i].name, name)) cs = &extra_csigs[i];
+    return cs;
+}
+
+// Attach what calling the host function at `a` needs: ctor/dtor `this` return,
+// C++ sret detection, or a marshalling signature from the C signature table.
+static void annotate_host_fn(uint64_t a, const char *name) {
+    if (!a) return;
+    if (is_ctor_dtor(name)) { Special *s = special_slot(a, 1); s->ret_this = 1; if (!s->name) s->name = strdup(name); }
+    if (!strncmp(name, "_Z", 2) && !image_for_addr(a)) { Special *s = special_slot(a, 1); s->cxx = 1; if (!s->name) s->name = strdup(name); }
+    Special *s0 = special_slot(a, 0);
+    if (!s0 || (!s0->fn && !s0->sig)) {
+        const struct CSig *cs = csig_lookup(name);
+        if (cs) {
+            Sig *sg = sig_parse(cs->types);
+            // variadic: arm64 passes the variable part on the stack, x86_64 in registers
+            if (cs->nfixed >= 0 || abi_needs_marshal(sg)) { Special *s = special_slot(a, 1); s->sig = sg; s->nfixed = cs->nfixed; if (!s->name) s->name = cs->name; }
+        }
+    }
+}
+
+// Host address for `name` (no leading underscore). h: library to search first
+// (NULL: none); search_all: also search every loaded image.
+static uint64_t resolve_host(const char *name, void *h, int search_all) {
+    char buf[1024];
+    uint64_t a = special_by_name(name);
+    if (a) return a;
+    for (int i = 0; long_double_fns[i]; i++)
+        if (!strcmp(long_double_fns[i], name)) { snprintf(buf, sizeof buf, "%.*s", (int)strlen(name) - 1, name); return (uint64_t)dlsym(RTLD_DEFAULT, buf); }
+    for (int i = 0; long_double_alias[i][0]; i++)
+        if (!strcmp(long_double_alias[i][0], name)) return (uint64_t)dlsym(RTLD_DEFAULT, long_double_alias[i][1]);
+    // arm64 fenv_t objects (the host's _FE_DFL_ENV has the x86 layout)
+    if (!strcmp(name, "_FE_DFL_ENV")) return (uint64_t)&g_dfl_env;
+    if (!strcmp(name, "_FE_DFL_DISABLE_DENORMS_ENV")) return (uint64_t)&g_dfl_nodenorm_env;
+    // x86_64 keeps the 32-bit-inode stat/dirent ABI under the plain name
+    if (!strchr(name, '$')) {
+        snprintf(buf, sizeof buf, "%s$INODE64", name);
+        if (h && (a = (uint64_t)dlsym(h, buf))) return a;
+        if (search_all && (a = (uint64_t)dlsym(RTLD_DEFAULT, buf))) return a;
+    }
+    if (h && (a = (uint64_t)dlsym(h, name))) return a;
+    if (search_all && (a = (uint64_t)dlsym(RTLD_DEFAULT, name))) return a;
+    // strip a $VARIANT suffix the host may not have
+    const char *dollar = strchr(name, '$');
+    if (dollar && search_all) {
+        snprintf(buf, sizeof buf, "%.*s", (int)(dollar - name), name);
+        if ((a = (uint64_t)dlsym(RTLD_DEFAULT, buf))) return a;
+    }
+    return 0;
+}
+
+uint64_t bridge_resolve(const char *mangled, const char *libpath, int weak) {
+    const char *name = mangled[0] == '_' ? mangled + 1 : mangled;
+    uint64_t a = resolve_host(name, lib_handle(libpath), 1);
+    if (a) { annotate_host_fn(a, name); return a; }
+    if (weak) return 0;
+    a = fake_addr();
+    Special *s = special_slot(a, 1); s->fn = missing_symbol; s->name = strdup(mangled);
+    if (g_log_calls) fprintf(stderr, "a64run: unresolved symbol %s (%s)\n", mangled, libpath ? libpath : "?");
+    return a;
+}
+
+// dlsym from the guest: exported guest symbols first (for the global handles),
+// then the host lookup with the same treatment as an import, so variadic and
+// specially handled functions called through the returned pointer still work.
+// a64run's own exported symbols are not visible to the guest.
+static void h_dlsym(CPU *c) {
+    void *h = (void *)c->x[0]; const char *name = (const char *)c->x[1];
+    if (!name) { c->x[0] = (uint64_t)dlsym(h, ""); return; }
+    static void *self_handle;
+    if (!self_handle) self_handle = dlopen(NULL, RTLD_NOW | RTLD_NOLOAD);
+    // RTLD_NEXT skips the calling image, so it never finds the guest's own exports
+    // (an interposer looking up the function it wraps must get the host one).
+    int global = h == RTLD_DEFAULT || h == RTLD_SELF || h == RTLD_MAIN_ONLY || h == RTLD_NEXT || (self_handle && h == self_handle);
+    char m[1024]; snprintf(m, sizeof m, "_%s", name);
+    if (global && h != RTLD_NEXT) { uint64_t g = guest_symbol(m); if (g) { c->x[0] = g; return; } }
+    uint64_t raw = (uint64_t)dlsym(h, name);
+    if (raw && is_own_code(raw)) raw = 0;
+    uint64_t a = 0;
+    if (global) a = resolve_host(name, NULL, 1);
+    else if (raw || special_by_name(name)) a = resolve_host(name, h, 0);
+    if (a && is_own_code(a) && special_slot(a, 0) == NULL) a = 0;
+    if (!a) a = raw;
+    if (a) annotate_host_fn(a, name);
+    c->x[0] = a;
+}
+
+void bridge_init(void) {
+    fake_region = mmap(NULL, 1 << 22, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    fake_next = 16;
+    A64_MAGIC_RET = (uint64_t)fake_region;
+    stub_region = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    if (stub_region == MAP_FAILED) { perror("a64run: cannot allocate callback stubs"); exit(127); }
+    objc_bridge_register(reg_special);
+    exec_register(reg_special);
+}

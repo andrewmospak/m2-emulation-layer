@@ -1,0 +1,9 @@
+# build output
+/build/
+# arm64 libc++/libc++abi/libunwind built from LLVM (see README for the build commands)
+/runtime/
+# LLVM source checkout and its build tree
+/third_party/
+.DS_Store
+*.o
+*.dSYM/

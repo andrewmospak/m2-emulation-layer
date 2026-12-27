@@ -1,0 +1,128 @@
+// a64run - user-mode arm64 macOS app translation layer for Intel Macs.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+typedef union {
+    uint8_t b[16]; uint16_t h[8]; uint32_t s[4]; uint64_t d[2];
+    int8_t sb[16]; int16_t sh[8]; int32_t ss[4]; int64_t sd[2];
+    float f[4]; double df[2];
+} vreg_t;
+
+typedef struct CPU {
+    uint64_t x[32];          // x[31] is never read (XZR) - SP is separate
+    uint64_t sp, pc;
+    uint32_t n, z, c, v;     // NZCV flags, each 0 or 1
+    vreg_t vr[32];
+    uint32_t fpcr, fpsr;
+    uint64_t tpidr;
+    uint64_t excl_addr, excl_val, excl_val2;
+    int excl_size;
+    uint64_t stack_lo, stack_hi;
+    uint64_t tsd[16];        // fake TPIDRRO_EL0 area
+    uint64_t code_lo, code_hi; // __TEXT range of the image currently executing
+} CPU;
+
+// Address the guest "returns" to when a host->guest call finishes.
+extern uint64_t A64_MAGIC_RET;
+
+// ---- cpu.c
+void cpu_run(CPU *c);
+CPU *cpu_new(size_t stack_size);
+void a64_fatal_insn(CPU *c, uint32_t insn, uint64_t pc, const char *what);
+
+// ---- simd.c
+int exec_fp_simd(CPU *c, uint32_t in);
+int exec_simd_ldst(CPU *c, uint32_t in);
+
+// ---- bridge.c
+typedef struct {
+    uint64_t i[8];      // x0-x7
+    uint64_t f[8];      // d0-d7 (raw low 64 bits)
+    uint64_t stk[64];   // stack argument area (bytes as 8-byte words)
+    int nstk;           // number of 8-byte words in stk
+    uint64_t x8;        // indirect result pointer
+    uint64_t ret[2];    // x0, x1
+    uint64_t fret[4];   // d0-d3
+} GuestArgs;
+
+// Native x86_64 call frame for a64_hostcall (offsets are used by hostcall.S)
+typedef struct {
+    uint64_t i[6];      // @0   rdi rsi rdx rcx r8 r9
+    uint64_t f[8];      // @48  xmm0-7 (low 64 bits)
+    uint64_t nstk;      // @112
+    uint64_t rax, rdx, xmm0, xmm1; // @120 @128 @136 @144
+    uint64_t stk[64];   // @152
+} HostCtx;
+void a64_hostcall(void *fn, HostCtx *ctx);
+
+// ---- abi.c: signature-driven marshalling between AAPCS64 (Apple) and SysV x86_64
+typedef struct Sig Sig;
+Sig *sig_parse(const char *types);          // Objective-C type encoding (offsets allowed)
+void abi_call_host(CPU *c, uint64_t fn, const Sig *sig, int nfixed);  // nfixed: -1 if not variadic
+uint64_t abi_host_stub(uint64_t guest_fn, const Sig *sig);           // native-callable wrapper
+int abi_needs_marshal(const Sig *sig);      // false if generic register mapping is exact
+void abi_init(void);
+extern const struct CSig { const char *name, *types; int nfixed; } g_csigs[];
+extern const int g_ncsigs;
+
+extern __thread CPU *cur_cpu;
+void bridge_init(void);
+int bridge_host_call(CPU *c, uint64_t fn);   // 1: pc was redirected into guest code
+uint64_t bridge_prepare_ptr(uint64_t v);
+const struct CSig *csig_find(const char *name);
+void objc_bridge_register(void (*reg)(const char *name, void (*fn)(CPU *)));
+int abi_sig_ret_in_memory(const Sig *s);
+void a64_fp_sync(CPU *c);                     // apply guest FPCR rounding/FZ to the host MXCSR
+uint32_t a64_fpsr_get(CPU *c);                // FPSR with the pending host exception flags folded in
+void a64_fpsr_set(CPU *c, uint32_t v);        // set FPSR, dropping the pending host flags
+uint32_t a64_fpsr_at(CPU *c, uint32_t mxcsr, uint32_t x87sw); // FPSR from a host signal context's FP state
+uint64_t guest_symbol(const char *mangled);   // export of any loaded guest image ("_foo")
+void a64_hostcall_safe(void *fn, HostCtx *ctx); // a64_hostcall that catches native ObjC/C++ exceptions
+int exc_take_pending(CPU *c);                  // start unwinding a caught native exception in the guest
+void exc_register(void (*reg)(const char *name, void (*fn)(CPU *)));
+void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a);
+uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+uint64_t bridge_resolve(const char *name, const char *libpath, int weak);
+uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr);
+
+// ---- exec.c: guest exec/posix_spawn of arm64-only programs (run them under a64run)
+void exec_set_self(const char *path);        // host path of the a64run executable
+void exec_register(void (*reg)(const char *name, void (*fn)(CPU *)));
+int a64_execve(const char *path, char *const argv[], char *const envp[]);
+int a64_execv(const char *path, char *const argv[]);
+int a64_execvp(const char *file, char *const argv[]);
+
+// ---- macho.c
+typedef struct { uint64_t lo, hi; } Range;
+typedef struct Image {
+    char path[1024];
+    uint8_t *map; size_t maplen;
+    uint64_t slide, header;       // header = runtime address of mach header
+    uint64_t entry;               // absolute entry point (0 if none)
+    Range code[32]; int ncode;
+    uint64_t inits[256]; int ninits;
+    uint64_t tlv_init, tlv_init_len, tlv_total_len;
+    void *dylib_handles[256]; char *dylib_names[256]; struct Image *dylib_images[256]; int ndylibs;
+    uint64_t text_lo, text_hi;
+    const uint8_t *trie; uint64_t trie_size;
+    char install_name[1024];
+    char *rpaths[32]; int nrpaths;
+    uint64_t eh_frame, eh_frame_len, unwind_info, unwind_info_len;
+    int is_dylib, inited;
+} Image;
+
+extern Image *g_images[64];
+extern int g_nimages;
+extern uint64_t g_code_lo, g_code_hi;   // fast path: main image __TEXT
+int is_guest_code(uint64_t a);
+struct Image *image_for_code(uint64_t a);
+int is_guest_text(uint64_t a);
+Image *macho_load(const char *path, Image *loader);
+void macho_run_initializers(Image *im, CPU *c, int argc, char **argv, char **envp, char **apple, void *progvars);
+extern char g_runtime_dir[1024];
+Image *image_for_addr(uint64_t a);
+
+extern int g_trace, g_log_calls;
+void objc_register_image(Image *im, CPU *c);
