@@ -269,7 +269,7 @@ static void exec_system(CPU *c, uint32_t in, uint64_t pc) {
         case SR(3, 3, 4, 4, 0): if (L) wX(c, Rt, c->fpcr); else c->fpcr = (uint32_t)rX(c, Rt); return;
         case SR(3, 3, 4, 4, 1): if (L) wX(c, Rt, a64_fpsr_get(c)); else a64_fpsr_set(c, (uint32_t)rX(c, Rt)); return;
         case SR(3, 3, 13, 0, 2): slot = &c->tpidr; break;
-        case SR(3, 3, 13, 0, 3): dummy = host_tsd_base(); slot = &dummy; break; // TPIDRRO_EL0: the real thread TSD
+        case SR(3, 3, 13, 0, 3): (void)val; dummy = host_tsd_base(); slot = &dummy; break; // TPIDRRO_EL0: the real thread TSD
         case SR(3, 3, 14, 0, 0): dummy = 24000000; slot = &dummy; break;
         case SR(3, 3, 14, 0, 1): case SR(3, 3, 14, 0, 2): // CNTPCT / CNTVCT
         case SR(3, 3, 14, 0, 5): case SR(3, 3, 14, 0, 6): // CNTPCTSS / CNTVCTSS

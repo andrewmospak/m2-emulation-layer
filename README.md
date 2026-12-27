@@ -11,6 +11,16 @@ make check           # cross-compiles the arm64 test programs (C, C++, ObjC, GUI
 ./build/a64run Some.app             # runs the bundle's CFBundleExecutable
 ```
 
+Child processes: when the guest starts an arm64-only program (`execve`,
+`execv`, `execvp`, `execvP`, `execl*`, `posix_spawn`, `posix_spawnp`, also
+after `fork` as Go does), it is started under a64run instead, with the same
+argv[0], arguments and environment. An arm64 tool inside a Java home
+(`<home>/bin/<tool>` next to a `release` file) is first replaced by the same
+tool of a native x86_64 Java with the same `JAVA_VERSION` (searched in
+`$A64RUN_JDK_DIR` or `~/.a64run/jdk`, then `/Library/Java/JavaVirtualMachines`
+and `~/Library/Java/JavaVirtualMachines`). Programs started by native code
+(`NSTask`, `system`, `popen`) are not seen and still fail with "bad CPU type".
+
 Debugging: `A64RUN_LOG=1` logs every call into native libraries (`A64RUN_LOG=2`
 also logs arguments and results), and `A64RUN_TRACE=1` traces every guest
 instruction (very slow).
@@ -109,3 +119,37 @@ and image offset, which makes the gap easy to fill.
 ## License
 
 MIT, see [LICENSE](LICENSE). The arm64 libc++, libc++abi and libunwind that the build fetches come from LLVM under the Apache License 2.0 with LLVM Exceptions.
+
+## Opening ARM apps by double-click
+
+`tools/install-auto-wrappers.sh` (run it again after rebuilding) sets up:
+
+- **Wrappers.** For every app whose main executable is arm64-only (no x86_64
+  slice; iOS/iPad apps are skipped), a small `<Name> (a64run).app` appears
+  next to it, with the same icon. Double-click that one instead of the
+  original. Folders that are scanned: `/Applications`, `~/Applications`,
+  `~/Downloads` (each with one level of subfolders) and `~/Desktop`. If the
+  app's folder isn't writable, the wrapper goes in `~/Applications/a64run/`.
+  A LaunchAgent (`local.a64run.scan`) runs `tools/a64run-scan.sh` at login,
+  when those folders change, and every 10 minutes. It refreshes wrappers
+  when the app's icon or name changes, and removes wrappers whose app is gone.
+  It only ever touches bundles it made (bundle id `local.a64run.*` plus a
+  marker line in the wrapper's script). `tools/make-wrapper.sh App.app` makes
+  one by hand.
+- **Quick Action.** In Finder, right-click any `.app` and choose Quick
+  Actions > Open with a64run. It works for apps in any folder.
+
+Wrappers and the Quick Action run a copy of a64run in `~/.a64run/bin`. They
+don't use `build/`, because macOS asks for consent before an app reads
+`~/Documents`. An app kept on the Desktop or in Downloads makes macOS ask once,
+the first time its wrapper opens it. Click Allow. The scanner runs as
+"a64run Scanner", and macOS asks once whether it may read the Desktop and
+Downloads folders. The scan waits for your answer. If you don't allow it,
+only the other folders are scanned.
+
+Logs: `~/Library/Logs/a64run/<Name>.log` for each app, and
+`~/Library/Logs/a64run/scan.log` for what the scanner created or removed.
+
+`tools/uninstall-auto-wrappers.sh` removes the LaunchAgent and the Quick
+Action. Add `--remove-wrappers` to delete the wrappers and the `~/.a64run`
+copy as well.

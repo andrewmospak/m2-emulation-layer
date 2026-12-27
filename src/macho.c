@@ -135,7 +135,7 @@ static void do_chained(Image *im, const uint8_t *data) {
     const char *syms = (const char *)data + h->symbols_offset;
     const uint8_t *imp = data + h->imports_offset;
     for (uint32_t i = 0; i < h->imports_count; i++) {
-        int64_t ord; int weak; uint32_t name_off; int64_t addend = 0;
+        int64_t ord = 0; int weak = 0; uint32_t name_off = 0; int64_t addend = 0;
         if (h->imports_format == 1 || h->imports_format == 2) {
             uint32_t v = ((const uint32_t *)imp)[h->imports_format == 1 ? i : i * 2];
             ord = (int8_t)(v & 0xff); weak = (v >> 8) & 1; name_off = v >> 9;

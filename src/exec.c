@@ -35,6 +35,31 @@ void exec_set_self(const char *path) { snprintf(g_self_exe, sizeof g_self_exe, "
 
 enum { BIN_OTHER = 0, BIN_X86 = 1, BIN_ARM64_ONLY = 2 };
 
+// A runnable arm64 program: an MH_EXECUTE (not a dylib/bundle), not arm64e-only (which
+// a64run rejects), and complete (the load commands and every segment fit in the file).
+// Anything else is left to the native call so the caller gets the kernel's error.
+static int arm64_exe_ok(const char *path, uint64_t base, const uint8_t *h, size_t n) {
+    if (n < sizeof(struct mach_header_64)) return 0;
+    struct mach_header_64 mh; memcpy(&mh, h, sizeof mh);
+    if (mh.magic != MH_MAGIC_64 || mh.filetype != MH_EXECUTE) return 0;
+    if ((mh.cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) return 0;
+    struct stat st; if (stat(path, &st) != 0) return 0;
+    uint64_t end = base + sizeof mh + mh.sizeofcmds;
+    if (end > (uint64_t)st.st_size) return 0;
+    if (sizeof mh + mh.sizeofcmds > n) return 1;          // commands beyond what we read: trust the size check
+    const uint8_t *lc = h + sizeof mh, *lim = lc + mh.sizeofcmds;
+    for (uint32_t i = 0; i < mh.ncmds && lc + 8 <= lim; i++) {
+        struct load_command l; memcpy(&l, lc, sizeof l);
+        if (l.cmdsize < 8 || lc + l.cmdsize > lim) return 0;
+        if (l.cmd == LC_SEGMENT_64) {
+            struct segment_command_64 sg; memcpy(&sg, lc, sizeof sg);
+            if (base + sg.fileoff + sg.filesize > (uint64_t)st.st_size) return 0;
+        }
+        lc += l.cmdsize;
+    }
+    return 1;
+}
+
 // What kind of program is the file at path? Anything unreadable or not a
 // Mach-O is BIN_OTHER (left to the kernel / the native call).
 static int bin_kind(const char *path) {
@@ -48,7 +73,7 @@ static int bin_kind(const char *path) {
     if (magic == MH_MAGIC_64 || magic == MH_MAGIC) {
         uint32_t cpu; memcpy(&cpu, buf + 4, 4);
         if ((cpu_type_t)cpu == CPU_TYPE_X86_64 || (cpu_type_t)cpu == CPU_TYPE_X86) return BIN_X86;
-        return (cpu_type_t)cpu == CPU_TYPE_ARM64 ? BIN_ARM64_ONLY : BIN_OTHER;
+        return (cpu_type_t)cpu == CPU_TYPE_ARM64 && arm64_exe_ok(path, 0, buf, (size_t)n) ? BIN_ARM64_ONLY : BIN_OTHER;
     }
     uint32_t bm = OSSwapBigToHostInt32(magic);
     if (bm != FAT_MAGIC && bm != FAT_MAGIC_64) return BIN_OTHER;
@@ -59,7 +84,14 @@ static int bin_kind(const char *path) {
     for (uint32_t i = 0; i < nfat; i++) {
         uint32_t cpu; memcpy(&cpu, buf + 8 + i * esz, 4); cpu = OSSwapBigToHostInt32(cpu);
         if ((cpu_type_t)cpu == CPU_TYPE_X86_64 || (cpu_type_t)cpu == CPU_TYPE_X86) return BIN_X86;
-        if ((cpu_type_t)cpu == CPU_TYPE_ARM64) arm = 1;
+        if ((cpu_type_t)cpu == CPU_TYPE_ARM64) {
+            uint64_t off;
+            if (bm == FAT_MAGIC) { uint32_t o; memcpy(&o, buf + 8 + i * esz + 8, 4); off = OSSwapBigToHostInt32(o); }
+            else { uint64_t o; memcpy(&o, buf + 8 + i * esz + 8, 8); off = OSSwapBigToHostInt64(o); }
+            uint8_t h[4096]; int fd2 = open(path, O_RDONLY | O_CLOEXEC); ssize_t hn = -1;
+            if (fd2 >= 0) { hn = pread(fd2, h, sizeof h, (off_t)off); close(fd2); }
+            if (hn > 0 && arm64_exe_ok(path, off, h, (size_t)hn)) arm = 1;
+        }
     }
     return arm ? BIN_ARM64_ONLY : BIN_OTHER;
 }
@@ -148,16 +180,18 @@ static int native_jdk_tool(const char *target, char *out, size_t outlen) {
 }
 
 // ---------------------------------------------------------------- rewriting
-typedef struct { const char *path; char *const *argv, *const *envp; char **mem[2]; char pathbuf[PATH_MAX]; } Exec;
+static __thread int g_force;
+typedef struct { const char *path; char *const *argv, *const *envp; char **mem[2]; char *rel; char pathbuf[PATH_MAX]; } Exec;
 
 static size_t vlen(char *const *v) { size_t n = 0; if (v) while (v[n]) n++; return n; }
 
 // Decide how to start path (already resolved; NULL argv/envp allowed as in libc).
 // Returns 1 if x was rewritten (x->path/argv/envp), 0 to leave the call alone.
 static int rewrite(Exec *x, const char *path, char *const *argv, char *const *envp) {
-    x->mem[0] = x->mem[1] = NULL;
-    if (!path || !is_exec_file(path) || bin_kind(path) != BIN_ARM64_ONLY) return 0;
-    if (native_jdk_tool(path, x->pathbuf, sizeof x->pathbuf)) {
+    x->mem[0] = x->mem[1] = NULL; x->rel = NULL;
+    if (!path) return 0;
+    if (!g_force && (!is_exec_file(path) || bin_kind(path) != BIN_ARM64_ONLY)) return 0;
+    if (!g_force && native_jdk_tool(path, x->pathbuf, sizeof x->pathbuf)) {
         if (g_log_calls) fprintf(stderr, "a64run: exec %s -> native %s\n", path, x->pathbuf);
         x->path = x->pathbuf; x->argv = argv; x->envp = envp;
         return 1;
@@ -168,7 +202,8 @@ static int rewrite(Exec *x, const char *path, char *const *argv, char *const *en
     if (!nv || !nenv) { free(nv); free(nenv); return 0; }
     size_t k = 0;
     nv[k++] = g_self_exe;
-    nv[k++] = (char *)path;
+    char *rel = NULL;                     // "./name": a target like "-h" must not read as an option
+    if (path[0] != '/' && asprintf(&rel, "./%s", path) >= 0) nv[k++] = rel; else nv[k++] = (char *)path;
     for (size_t i = 1; i < na; i++) nv[k++] = argv[i];
     nv[k] = NULL;
     k = 0;
@@ -176,15 +211,19 @@ static int rewrite(Exec *x, const char *path, char *const *argv, char *const *en
     char *a0 = NULL;
     if (na && asprintf(&a0, "A64RUN_ARGV0=%s", argv[0]) >= 0) nenv[k++] = a0;
     nenv[k] = NULL;
-    x->mem[0] = nv; x->mem[1] = nenv; x->path = g_self_exe; x->argv = nv; x->envp = nenv;
+    x->mem[0] = nv; x->mem[1] = nenv; x->rel = rel; x->path = g_self_exe; x->argv = nv; x->envp = nenv;
     x->pathbuf[0] = 0;
     if (g_log_calls) fprintf(stderr, "a64run: exec %s (arm64) under %s\n", path, g_self_exe);
     return 1;
 }
 
+static int force_rewrite(Exec *x, const char *path, char *const *argv, char *const *envp) {
+    g_force = 1; int r = rewrite(x, path, argv, envp); g_force = 0; return r;
+}
+
 static void rewrite_free(Exec *x) {
     if (x->mem[1]) for (char **e = x->mem[1]; *e; e++) if (!strncmp(*e, "A64RUN_ARGV0=", 13)) { free(*e); break; }
-    free(x->mem[0]); free(x->mem[1]);
+    free(x->mem[0]); free(x->mem[1]); free(x->rel);
 }
 
 // PATH search as execvp/posix_spawnp do: the first executable regular file.
@@ -239,8 +278,13 @@ static int spawn_common(pid_t *pid, const char *file, int search, const posix_sp
         path = p;
     }
     Exec x;
-    if (!rewrite(&x, path, argv, envp))
-        return search ? posix_spawnp(pid, file, fa, attr, argv, envp) : posix_spawn(pid, path, fa, attr, argv, envp);
+    if (!rewrite(&x, path, argv, envp)) {
+        int r = search ? posix_spawnp(pid, file, fa, attr, argv, envp) : posix_spawn(pid, path, fa, attr, argv, envp);
+        // A relative path may name a different file after a chdir file action (addchdir_np):
+        // the kernel then refuses an arm64 program with EBADARCH, so start it under a64run,
+        // which resolves the path in the child's directory.
+        if (r != EBADARCH || search || !path || path[0] == '/' || !force_rewrite(&x, path, argv, envp)) return r;
+    }
     int r = posix_spawn(pid, x.path, fa, attr, x.argv, x.envp);
     rewrite_free(&x);
     return r;

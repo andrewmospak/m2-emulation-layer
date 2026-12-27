@@ -2,8 +2,9 @@
 # Make a double-clickable wrapper app that opens an arm64 app through a64run.
 # usage: tools/make-wrapper.sh /path/to/App.app [output-dir]   (default: next to the app)
 # Makes "<output-dir>/<Name> (a64run).app". An existing bundle of that name is
-# replaced only if it is one of our wrappers. A64RUN_BIN overrides the a64run
-# binary (default: build/a64run of this checkout).
+# replaced only if it is one of our wrappers. The wrapper runs ~/.a64run/bin/a64run
+# when installed (tools/install-auto-wrappers.sh), else build/a64run;
+# A64RUN_BIN overrides.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/a64run-common.sh"
@@ -14,10 +15,8 @@ src="${src%/}"
 [ -d "$src/Contents" ] || { echo "not an app bundle: $1" >&2; exit 1; }
 case "$src" in *$'\n'*|*$'\r'*) echo "app path contains a line break, skipped: $src" >&2; exit 1;; esac
 
-a64run="${A64RUN_BIN:-$(cd "$here/.." && pwd)/build/a64run}"
-# A launchd job may not be allowed to look inside ~/Documents, so a given
-# A64RUN_BIN is trusted; the checkout's own binary must exist.
-[ -n "${A64RUN_BIN:-}" ] || [ -x "$a64run" ] || { echo "build a64run first (make)" >&2; exit 1; }
+a64run="$(a64_default_bin "$here")"
+[ -x "$a64run" ] || echo "warning: $a64run does not exist yet (run make, then tools/install-auto-wrappers.sh)" >&2
 
 name="$(basename "$src" .app)"
 outdir="${2:-$(dirname "$src")}"
@@ -45,9 +44,9 @@ mkdir -p "$w/Contents/MacOS" "$w/Contents/Resources"
 	printf '# a64run-source: %s\n' "$src"
 	printf '# a64run-bin: %s\n' "$a64run"
 	printf '# a64run-sig: %s\n' "$sig"
-	printf 'src=%q\n' "$src"
-	printf 'bin=%q\n' "$a64run"
-	printf 'log=%q\n' "$name.log"
+	printf 'src=%s\n' "$(a64_sq "$src")"
+	printf 'bin=%s\n' "$(a64_sq "$a64run")"
+	printf 'log=%s\n' "$(a64_sq "$name.log")"
 	cat <<'SH'
 mkdir -p "$HOME/Library/Logs/a64run"
 exec "$bin" "$src" "$@" >> "$HOME/Library/Logs/a64run/$log" 2>&1

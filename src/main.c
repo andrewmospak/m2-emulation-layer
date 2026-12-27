@@ -132,16 +132,25 @@ int main(int argc, char **argv, char **envp) {
     if (!im->entry) { fprintf(stderr, "a64run: %s has no entry point (is it a library?)\n", path); return 127; }
 
     // Present the guest's argv to the host runtime (getprogname, _NSGetArgv, ...)
+    // Laid out as the kernel does: argv, NULL, envp, NULL, apple, NULL in one
+    // array. Some runtimes (Go's) find envp and executable_path by walking past
+    // the end of argv instead of using main's other arguments.
     int gargc = argc - 1;
-    char **gargv = argv + 1;
+    char **env = *_NSGetEnviron();   // A64RUN_ARGV0 may have been removed above
+    int nenv = 0; while (env[nenv]) nenv++;
+    char **block = calloc(gargc + nenv + 5, sizeof *block);
+    char **gargv = block;
+    for (int i = 0; i < gargc; i++) gargv[i] = argv[i + 1];
     gargv[0] = argv0 ? argv0_buf : path;
+    envp = gargv + gargc + 1;
+    for (int i = 0; i < nenv; i++) envp[i] = env[i];
+    char **apple = envp + nenv + 1;
     *_NSGetArgc() = gargc;
     *_NSGetArgv() = gargv;
     const char *prog = strrchr(gargv[0], '/'); setprogname(prog ? prog + 1 : gargv[0]);
-    envp = *_NSGetEnviron();   // A64RUN_ARGV0 may have been removed above
     static char exe_path[PATH_MAX + 32];
     snprintf(exe_path, sizeof exe_path, "executable_path=%s", path);
-    char *apple[] = { exe_path, NULL };
+    apple[0] = exe_path;
 
     struct { uint64_t mh; int *argc; char ***argv; char ***envp; char **prog; } progvars =
         { im->header, _NSGetArgc(), _NSGetArgv(), _NSGetEnviron(), _NSGetProgname() };

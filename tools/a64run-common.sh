@@ -59,3 +59,17 @@ a64_xml() {
 	s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"
 	printf '%s' "$s"
 }
+
+# Single-quote a string for bash source (safe for any bytes, unlike bash 3.2's %q with UTF-8).
+a64_sq() { local q="'\\''"; local s="${1//\'/$q}"; printf "'%s'" "$s"; }
+
+# The a64run binary wrappers and the Quick Action use: $A64RUN_BIN if set, else
+# the installed copy (~/.a64run/bin/a64run, outside the privacy-protected
+# Documents folder, so double-clicked wrappers don't hang on a consent prompt),
+# else build/a64run of the checkout. $1 is the tools directory.
+A64_HOME="$HOME/.a64run"
+a64_default_bin() {
+	if [ -n "${A64RUN_BIN:-}" ]; then printf '%s\n' "$A64RUN_BIN"
+	elif [ -x "$A64_HOME/bin/a64run" ]; then printf '%s\n' "$A64_HOME/bin/a64run"
+	else printf '%s\n' "$(cd "$1/.." && pwd)/build/a64run"; fi
+}
