@@ -10,11 +10,27 @@
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <sys/ucontext.h>
 
 static void crash_handler(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
+    if ((sig == SIGSEGV || sig == SIGBUS) && bridge_fault(sig, si, uc)) return;
     CPU *c = cur_cpu;
+    ucontext_t *u = uc;
+    if (sig == SIGILL && u && u->uc_mcontext && *(const uint16_t *)u->uc_mcontext->__ss.__rip == 0x0b0f) {
+        // ud2 in a native library: a deliberate trap (Swift runtime checks, __builtin_trap),
+        // which has normally printed its own message
+        Dl_info hd; uint64_t rip = u->uc_mcontext->__ss.__rip;
+        if (g_log_calls) fprintf(stderr, "a64run: native code trapped in %s (%s)\n", dladdr((void *)rip, &hd) && hd.dli_sname ? hd.dli_sname : "?", hd.dli_fname ? hd.dli_fname : "?");
+        signal(sig, SIG_DFL);   // returning re-runs the ud2, which now ends the process as natively
+        return;
+    }
     fprintf(stderr, "\na64run: guest crashed (signal %d, fault address %p)\n", sig, si->si_addr);
+    if (u && u->uc_mcontext) {
+        uint64_t rip = u->uc_mcontext->__ss.__rip; Dl_info hd;
+        fprintf(stderr, "  native rip=0x%llx", (unsigned long long)rip);
+        if (dladdr((void *)rip, &hd) && hd.dli_sname) fprintf(stderr, " (%s+0x%llx in %s)", hd.dli_sname, (unsigned long long)(rip - (uint64_t)hd.dli_saddr), hd.dli_fname);
+        fprintf(stderr, " rsp=0x%llx rbp=0x%llx\n", (unsigned long long)u->uc_mcontext->__ss.__rsp, (unsigned long long)u->uc_mcontext->__ss.__rbp);
+    }
     if (c) {
         Image *im = image_for_addr(c->pc - 4);
         fprintf(stderr, "  guest pc=0x%llx", (unsigned long long)(c->pc - 4));
@@ -31,6 +47,29 @@ static void crash_handler(int sig, siginfo_t *si, void *uc) {
     }
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+// The native Swift runtime reads the process arguments once and caches them
+// (CommandLine.unsafeArgv, .argc, .arguments); native frameworks already read them
+// at a64run's start-up. Store the guest's through the stdlib's own setters. These
+// swiftcc functions take and return at most two plain words, like C.
+static void swift_set_arguments(char **argv, int argc) {
+    typedef struct { uint64_t a, b; } W2;
+    void (*ovr)(char **, int) = dlsym(RTLD_DEFAULT, "_swift_stdlib_overrideUnsafeArgvArgc");
+    void (*set_uargv)(char **) = dlsym(RTLD_DEFAULT, "$ss11CommandLineO11_unsafeArgvSpySpys4Int8VGSgGvsZ");
+    void (*set_argc)(int32_t) = dlsym(RTLD_DEFAULT, "$ss11CommandLineO5_argcs5Int32VvsZ");
+    void (*set_args)(uint64_t) = dlsym(RTLD_DEFAULT, "$ss11CommandLineO9argumentsSaySSGvsZ");
+    W2 (*mkstr)(const char *) = dlsym(RTLD_DEFAULT, "$sSS7cStringSSSPys4Int8VG_tcfC");
+    W2 (*alloc)(intptr_t, const void *) = dlsym(RTLD_DEFAULT, "$ss27_allocateUninitializedArrayySayxG_BptBwlF");
+    const void *string_meta = dlsym(RTLD_DEFAULT, "$sSSN");
+    if (ovr) ovr(argv, argc);
+    if (!set_uargv || !set_argc || !set_args || !mkstr || !alloc || !string_meta) return;
+    set_uargv(argv);
+    set_argc(argc);
+    W2 arr = alloc(argc, string_meta);          // (array, element storage)
+    W2 *elts = (W2 *)arr.b;
+    for (int i = 0; i < argc; i++) elts[i] = mkstr(argv[i]);
+    set_args(arr.a);                            // takes ownership
 }
 
 // Given a .app bundle, find Contents/MacOS/<executable>.
@@ -151,6 +190,9 @@ int main(int argc, char **argv, char **envp) {
     static char exe_path[PATH_MAX + 32];
     snprintf(exe_path, sizeof exe_path, "executable_path=%s", path);
     apple[0] = exe_path;
+
+    swift_set_arguments(gargv, gargc);
+    objc_set_process_arguments(gargv, gargc);
 
     struct { uint64_t mh; int *argc; char ***argv; char ***envp; char **prog; } progvars =
         { im->header, _NSGetArgc(), _NSGetArgv(), _NSGetEnviron(), _NSGetProgname() };

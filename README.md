@@ -94,11 +94,32 @@ redirected there.
   Native exceptions (for example `NSRangeException` from Foundation) are
   caught at the call boundary and re-thrown inside the guest.
 
+- **Swift** (`src/bridge.c`, `src/hostcall.S`, `src/macho.c`, `src/objc.c`):
+  arm64 Swift code runs against the native x86_64 `libswiftCore` and overlays.
+  Calls to native Swift functions map the swiftcc registers (x20 self to r13,
+  x21 error to r12 and back, x22 async context to r14, x8 indirect result to
+  rax) and take up to four integer and four vector results. Native code that
+  calls guest code (witnesses, closures, value witnesses, async partial
+  functions) either goes through a stub made for that pointer, or faults on
+  the non-executable guest text and is redirected to the same trampoline. The
+  convention is C, swiftcc or swifttailcc: async functions (whose callee pops
+  its argument area) are the targets of the image's async function pointers
+  (`...Tu`) and the functions whose own demangled type is `async` (a closure
+  inside an async function is not). Unsignatured native calls get the first
+  48 words of the guest stack as stack arguments. `withVaList`/`getVaList`
+  work both inlined (the arm64 `__VaListBuilder` gets its own copy of the class
+  metadata) and through the native stdlib (its x86_64 `va_list` is recognised
+  and passed on as is). Swift classes are realized in place, and the
+  image's `__swift5_protos`, `__swift5_proto` and `__swift5_types` sections are
+  registered with the native runtime. `CommandLine.arguments` and
+  `ProcessInfo.arguments` are the guest's.
+
 ## Status
 
 | Works | Doesn't yet |
 |---|---|
-| C programs: stdio, files, dirs, math, strings, qsort, setjmp, pthreads, atomics, `_Thread_local`, signals | Swift; Metal / OpenGL rendering |
+| C programs: stdio, files, dirs, math, strings, qsort, setjmp, pthreads, atomics, `_Thread_local`, signals | Metal / OpenGL rendering |
+| Swift: structs, enums, generics, protocols, classes, closures, errors, String, collections, Foundation, GCD, ObjC interop, async/await and actors, AppKit | 128-bit SIMD values passed in registers directly to native Swift functions (only the low 64 bits are carried); Swift macros/plugins and the `Observation` / `SwiftUI` stack are untested |
 | C++17 with the arm64 libc++: strings, streams, containers, threads, exceptions, `<filesystem>`, `<regex>` | arm64e binaries; direct `svc` syscalls; JIT |
 | Foundation: strings, collections, NSValue, JSON, files, dates, NSLog, GCD, NSOperationQueue, timers, run loop, notifications, KVO/KVC, `@try/@catch/@finally` | Guest exceptions escaping into native frames (they abort with a message) |
 | Objective-C classes, categories, protocols, ARC, weak references, swizzling, forwarding, NSCoding, blocks | Variadic C functions not in the handled list that take floating-point varargs |
@@ -115,6 +136,16 @@ and image offset, which makes the gap easy to fill.
   `tests/objc/build.sh` builds each for arm64 and, as a reference, for x86_64.
   `tests/objc/run.sh` runs the arm64 builds under a64run. The GUI apps open a
   window for about 3 seconds, check their own drawing pixels, and quit.
+- `tests/swift/`: nineteen Swift programs, from hello-world to async/await,
+  task groups, async sequences, C interop and `withVaList`, calls with many
+  stack arguments, and AppKit. A `// FLAGS:` line adds compiler flags. `tests/swift/run.sh` builds each for arm64 and x86_64 and passes when
+  the arm64 build under a64run prints the same output and exits with the same
+  status as the native build (`SWIFTFLAGS=-Onone` to test debug builds). `make
+  check` runs it when `swiftc` is installed. A64RUN_LOG=1 reports how many
+  native calls into guest code went through the fault path, and where a guest
+  trap (`brk`) happened. A trap compiled into guest code ends the process with
+  SIGTRAP (exit 133) as on Apple silicon, where the x86_64 build gets SIGILL
+  (132); the tests avoid such traps.
 
 ## License
 

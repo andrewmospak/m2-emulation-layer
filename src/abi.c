@@ -260,7 +260,8 @@ void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
         if (ns > 60) break;
         if (t->kind == K_INT) {
             uint64_t v = ext(b, t);
-            if (t->valist) { // guest va_list is a plain pointer to 8-byte stack slots
+            if (t->valist && a64_is_host_va(v)) { /* built by the native Swift runtime: already x86 */ }
+            else if (t->valist) { // guest va_list is a plain pointer to 8-byte stack slots
                 uint32_t *va = (uint32_t *)(arena + used); used += 24;
                 va[0] = 48; va[1] = 176; memcpy(va + 2, &v, 8); memset(va + 4, 0, 8);
                 v = (uint64_t)va;

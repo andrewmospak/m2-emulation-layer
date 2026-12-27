@@ -37,13 +37,13 @@ static int guest_fn_takes_sret(uint64_t fn);
 
 // ---------------------------------------------------------------- address -> handler table
 typedef void (*special_fn)(CPU *c);
-typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; } Special;
-#define SPECIAL_CAP 8192
+typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; int swift; } Special;
+#define SPECIAL_CAP 32768
 static Special specials[SPECIAL_CAP];
 static uint8_t *fake_region; static uint64_t fake_next;
 
 static Special *special_slot(uint64_t addr, int create) {
-    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) >> 51;
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) >> 49;
     for (int i = 0; i < SPECIAL_CAP; i++) {
         Special *s = &specials[(h + i) & (SPECIAL_CAP - 1)];
         if (s->addr == addr) return s;
@@ -94,6 +94,7 @@ void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
     c->sp = sp;
     for (int i = 0; i < 8; i++) { c->x[i] = a->i[i]; c->vr[i].d[0] = a->f[i]; c->vr[i].d[1] = 0; }
     c->x[8] = a->x8;
+    c->x[20] = a->x20; c->x[21] = a->x21; c->x[22] = a->x22;
     c->x[30] = A64_MAGIC_RET;
     c->pc = fn;
     CPU *prev = cur_cpu; cur_cpu = c;
@@ -107,8 +108,9 @@ void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
     cpu_run(c);
     cur_level = lv.prev;
     cur_cpu = prev;
-    a->ret[0] = c->x[0]; a->ret[1] = c->x[1];
+    for (int i = 0; i < 4; i++) a->ret[i] = c->x[i];
     for (int i = 0; i < 4; i++) a->fret[i] = c->vr[i].d[0];
+    a->x21_out = c->x[21];
     // keep callee-visible memory effects, restore register state. FPSR is thread state, not a
     // register the callee saves: what the guest code did to its flags stays (as the host MXCSR does).
     uint32_t fpsr = c->fpsr;
@@ -173,11 +175,45 @@ uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr) {
     return r;
 }
 
+// Stubs into a64_fault_entry, which takes both the C and the Swift register
+// conventions (deciding per target): for guest functions handed to native Swift
+// code, and for witness table entries. Same effect as the fault path, without the
+// signal. Layout: movabs r11, gaddr; jmp *[rip+0]; .quad a64_fault_entry
+// (rax, an argument register in swiftcc, stays untouched).
+extern void a64_fault_entry(void);
+static uint8_t *xstub_region; static size_t xstub_used;
+static StubEnt xstubs[STUB_CAP];
+#define XSTUB_SIZE 24
+#define XSTUB_REGION (2u << 20)
+uint64_t bridge_any_stub(uint64_t gaddr) {
+    pthread_mutex_lock(&stub_lock);
+    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> 50;
+    StubEnt *e = NULL;
+    for (int i = 0; i < STUB_CAP; i++) {
+        e = &xstubs[(h + i) & (STUB_CAP - 1)];
+        if (e->g == gaddr || !e->g) break;
+    }
+    if (e->g != gaddr) {
+        if (xstub_used + XSTUB_SIZE > XSTUB_REGION) { pthread_mutex_unlock(&stub_lock); return gaddr; } // full: the fault path still works
+        uint8_t *p = xstub_region + xstub_used; xstub_used += XSTUB_SIZE;
+        uint64_t entry = (uint64_t)a64_fault_entry;
+        p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gaddr, 8);        // movabs r11, gaddr
+        p[10] = 0xFF; p[11] = 0x25; memset(p + 12, 0, 4);          // jmp *0(%rip)
+        memcpy(p + 16, &entry, 8);
+        e->g = gaddr; e->h = (uint64_t)p;
+    }
+    uint64_t r = e->h;
+    pthread_mutex_unlock(&stub_lock);
+    return r;
+}
+
 uint64_t abi_guest_for_stub(uint64_t h);
 static uint64_t guest_for_any_stub(uint64_t h) {
     if (stub_region && h >= (uint64_t)stub_region && h < (uint64_t)stub_region + stub_used) { uint64_t g; memcpy(&g, (void *)(h + 2), 8); return g; }
+    if (xstub_region && h >= (uint64_t)xstub_region && h < (uint64_t)xstub_region + xstub_used) { uint64_t g; memcpy(&g, (void *)(h + 2), 8); return g; }
     return abi_guest_for_stub(h);
 }
+uint64_t bridge_guest_for_stub(uint64_t h) { return guest_for_any_stub(h); }
 
 // Blocks: a guest block passed to native code has an arm64 invoke pointer (and
 // maybe copy/dispose helpers). Swap them for native stubs, in place.
@@ -366,6 +402,21 @@ static uint64_t host_call_ints(void *fn, const uint64_t *args, int n) {
     return ctx.rax;
 }
 
+// Is the native function at `fn` Swift code (so it may take guest closures as raw
+// code pointers)? Bound imports are classified by name; other addresses (witness
+// and vtable entries of native types) by the library they live in.
+static int host_fn_is_swift(uint64_t fn) {
+    int r = site_cache(fn | 1ull << 61, -1); if (r >= 0) return r;
+    Dl_info di; r = 0;
+    if (dladdr((void *)fn, &di)) {
+        if (di.dli_fname && (strstr(di.dli_fname, "/libswift") || strstr(di.dli_fname, "/usr/lib/swift/"))) r = 1;
+        else if (di.dli_sname && di.dli_saddr == (void *)fn && !strncmp(di.dli_sname, "$s", 2)) r = 1;
+    }
+    site_cache(fn | 1ull << 61, r);
+    return r;
+}
+
+#define HOST_STACK_WORDS 48   // guest stack words passed on to unsignatured native calls
 static int bridge_host_call_inner(CPU *c, uint64_t fn);
 int bridge_host_call(CPU *c, uint64_t fn) {
     a64_fp_sync(c);
@@ -389,24 +440,189 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
         else fprintf(stderr, "[a64run] -> %p\n", (void *)fn);
     }
     HostCtx ctx;
-    uint64_t ints[24]; int ni = 0;
+    uint64_t ints[9 + HOST_STACK_WORDS]; int ni = 0;
+    // Swift functions get guest code pointers as they are (a closure's function and
+    // its context travel separately; a C callback stub would drop swiftself). If
+    // native code calls one, the fault handler runs it with the right convention.
+    int swift = (s && s->swift) || host_fn_is_swift(fn);
     // C functions with struct results are described by the signature table; this
     // heuristic only covers C++ (mangled) host functions returning classes by value.
     if (s && s->cxx && call_site_has_sret(c->x[30])) ints[ni++] = c->x[8];
-    for (int i = 0; i < 8; i++) ints[ni++] = conv_arg(c->x[i]);
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = c->x[i];
+        if (!swift) v = conv_arg(v);
+        else if (is_guest_text(v)) v = bridge_any_stub(v);
+        else maybe_block(v);
+        ints[ni++] = v;
+    }
+    // The size of the caller's outgoing argument area is unknown: pass a generous
+    // part of the guest stack (Swift initializers such as DateComponents' take
+    // dozens of scalars). Stay inside the guest stack when sp is in it.
     const uint64_t *gs = (const uint64_t *)c->sp;
-    for (int k = 0; k < 8; k++) ints[ni++] = gs[k];
+    int nw = HOST_STACK_WORDS;
+    if (c->sp >= c->stack_lo && c->sp < c->stack_hi && (c->stack_hi - c->sp) / 8 < (uint64_t)nw) nw = (int)((c->stack_hi - c->sp) / 8);
+    for (int k = 0; k < nw; k++) ints[ni++] = gs[k];
     for (int i = 0; i < 6; i++) ctx.i[i] = ints[i];
     ctx.nstk = ni - 6;
     for (int k = 0; k < ni - 6; k++) ctx.stk[k] = ints[6 + k];
     for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
-    a64_hostcall_safe((void *)fn, &ctx);
+    // The Swift calling convention's extra registers. Harmless for C functions:
+    // r12-r14 are callee-saved there and rax only bounds the vector registers of a
+    // variadic call (which these generic calls never pass).
+    ctx.r12 = c->x[21]; ctx.r13 = c->x[20]; ctx.r14 = c->x[22]; ctx.rax_in = c->x[8];
+    a64_hostcall_swift_safe((void *)fn, &ctx);
     if (g_log_calls > 1) fprintf(stderr, "[a64run]    (x0=%llx x1=%llx) = %llx  lr=%llx sp=%llx\n", (unsigned long long)ctx.i[0], (unsigned long long)ctx.i[1], (unsigned long long)ctx.rax, (unsigned long long)c->x[30], (unsigned long long)c->sp);
-    c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
+    c->x[0] = ctx.rax; c->x[1] = ctx.rdx; c->x[2] = ctx.rcx; c->x[3] = ctx.r8;
+    c->x[21] = ctx.r12_out;
     if (s && s->ret_this) c->x[0] = this_ptr; // arm64 C++ ctors/dtors return this
     memset(&c->vr[0], 0, 16); c->vr[0].d[0] = ctx.xmm0;
     memset(&c->vr[1], 0, 16); c->vr[1].d[0] = ctx.xmm1;
+    memset(&c->vr[2], 0, 16); c->vr[2].d[0] = ctx.xmm2;
+    memset(&c->vr[3], 0, 16); c->vr[3].d[0] = ctx.xmm3;
     return 0;
+}
+
+// ---------------------------------------------------------------- native -> guest through a fault
+// Guest images are mapped without execute permission. When native code calls (or
+// jumps to) guest code through a pointer it got some other way than a callback
+// stub - a Swift value/protocol witness table, a vtable, a metadata accessor
+// reached through a relative pointer, an Objective-C IMP of a Swift class - the
+// fetch faults. bridge_fault resumes at a64_fault_entry, which takes the
+// arguments in the C and Swift conventions at once and runs the guest function.
+static int guest_fault_handler(int sig, void *info, void *uc);
+
+// Calling convention of the guest function at `g`: 0 C (or Objective-C), 1 swiftcc,
+// 2 swifttailcc (async functions and their partial functions). Decided from the
+// symbol table; without a symbol, functions in Swift images are taken as swiftcc.
+enum { CONV_C, CONV_SWIFT, CONV_SWIFTTAIL };
+// Does a demangled Swift name describe an async function? Only the function's own
+// type counts: the entity comes first and its context follows a top-level " in ",
+// so a closure or local type inside an async function, or a function that merely
+// takes an async closure (parenthesized), is not async. For thunks ("... from A to
+// B") the type converted to decides.
+static int demangled_is_async(const char *d) {
+    int depth = 0, seen = 0, verdict = -1;
+    for (const char *p = d; *p; p++) {
+        if (p[0] == '-' && p[1] == '>') {
+            if (depth == 0 && verdict < 0) verdict = seen;   // the result type follows
+            p++; continue;
+        }
+        char ch = *p;
+        if (ch == '(' || ch == '[' || ch == '<' || ch == '{') { depth++; continue; }
+        if (ch == ')' || ch == ']' || ch == '>' || ch == '}') { if (depth) depth--; continue; }
+        if (depth || ch != ' ') continue;
+        if (!strncmp(p, " in ", 4)) break;
+        if (!strncmp(p, " to ", 4)) { seen = 0; verdict = -1; continue; }
+        if ((!strncmp(p, " async", 6) && (p[6] == ' ' || !p[6])) || (!strncmp(p, " @async", 7) && (p[7] == ' ' || !p[7])))
+            seen = 1;
+    }
+    return verdict >= 0 ? verdict : seen;
+}
+static int swift_name_is_async(const char *n) {
+    size_t l = strlen(n);
+    // async partial functions: ...TQ<n>_ (await resume) and ...TY<n>_ (suspend resume)
+    if (l > 4 && n[l - 1] == '_') {
+        const char *p = n + l - 2;
+        while (p > n && p[0] >= '0' && p[0] <= '9') p--;
+        if (p > n + 1 && p[-1] == 'T' && (p[0] == 'Q' || p[0] == 'Y')) return 1;
+    }
+    static char *(*demangle)(const char *, size_t, char *, size_t *, uint32_t);
+    static int looked;
+    if (!looked) { demangle = (char *(*)(const char *, size_t, char *, size_t *, uint32_t))dlsym(RTLD_DEFAULT, "swift_demangle"); looked = 1; }
+    if (!demangle) return 0;
+    const char *m = n[0] == '_' ? n + 1 : n;
+    char *d = demangle(m, strlen(m), NULL, NULL, 0);
+    if (!d) return 0;
+    int r = demangled_is_async(d);
+    if (g_log_calls > 1) fprintf(stderr, "[a64run]    %s: %s%s\n", n, d, r ? " [async]" : "");
+    free(d);
+    return r;
+}
+// A reabstraction thunk (<from-type><to-type>TR) whose target impl function type has
+// the block (B) or C (C) convention is a block invoke function or a C function pointer.
+static int thunk_to_foreign(const char *n) {
+    const char *tr = strstr(n, "TR");
+    if (!tr) return 0;
+    int last = 0;
+    for (const char *p = n + 3; p < tr; p++) {
+        if (p[0] != 'I' || (p[-1] >= '0' && p[-1] <= '9')) continue;
+        const char *q = p + 1; int k = 0;
+        while (k < 3 && *q >= 'a' && *q <= 'z') { q++; k++; }
+        if (k >= 1 && *q >= 'A' && *q <= 'Z') last = *q;
+    }
+    return last == 'B' || last == 'C';
+}
+static int guest_fn_conv(uint64_t g) {
+    int r = site_cache(g | 1ull << 62, -1); if (r >= 0) return r;
+    uint64_t start = 0;
+    const char *n = guest_symbol_at(g, &start);
+    if (n && start == g) {
+        size_t l = strlen(n);
+        if (!strncmp(n, "_$s", 3) || !strncmp(n, "_$S", 3) || !strncmp(n, "_$e", 3)) {
+            // Objective-C and C entry points of Swift code ("To" thunks: @objc methods,
+            // @convention(c) closures) and block invoke thunks use the C convention.
+            if ((l > 2 && !strcmp(n + l - 2, "To")) || thunk_to_foreign(n)) r = CONV_C;
+            else r = guest_fn_is_async(g) || swift_name_is_async(n) ? CONV_SWIFTTAIL : CONV_SWIFT;
+        } else if (!strncmp(n, "_async_Main", 11)) r = CONV_SWIFTTAIL;   // async top-level code and its partials
+        else r = (!strncmp(n, "___swift_", 9) || !strncmp(n, "__swift_", 8)) ? CONV_SWIFT : CONV_C;
+    } else {
+        Image *im = image_for_code(g);
+        r = guest_fn_is_async(g) ? CONV_SWIFTTAIL : im && im->is_swift ? CONV_SWIFT : CONV_C;
+    }
+    site_cache(g | 1ull << 62, r);
+    return r;
+}
+
+typedef struct { uint64_t i[6], f[8], rax, r12, r13, r14, pop; } FaultFrame;
+void a64_callback_any(uint64_t g, FaultFrame *fr, const uint64_t *stk) {
+    CPU *c = cur_cpu;
+    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    GuestArgs a; memset(&a, 0, sizeof a);
+    int conv = guest_fn_conv(g), swift = conv != CONV_C;
+    // Stack arguments: the callee's argument count is unknown, so pass on a generous
+    // part of the caller's frame (reading past it is harmless).
+    enum { NSTK = 34 };
+    uint64_t ints[6 + NSTK]; for (int i = 0; i < 6; i++) ints[i] = fr->i[i]; for (int i = 0; i < NSTK; i++) ints[6 + i] = stk[i];
+    int k = 0;
+    uint64_t sret = 0;
+    if (swift) a.x8 = fr->rax;                       // swiftcc indirect result: rax <-> x8
+    else if (guest_fn_takes_sret(g)) { sret = ints[0]; a.x8 = sret; k = 1; } // C: hidden first argument
+    for (int i = 0; i < 8; i++) a.i[i] = ints[k + i];
+    a.nstk = NSTK - 2 - k;
+    for (int i = 0; i < a.nstk; i++) a.stk[i] = ints[k + 8 + i];
+    for (int i = 0; i < 8; i++) a.f[i] = fr->f[i];
+    a.x20 = fr->r13; a.x21 = fr->r12; a.x22 = fr->r14;
+    if (g_log_calls) {
+        const char *n = guest_symbol_at(g, NULL);
+        fprintf(stderr, "[a64run] <- native calls guest %s (%s)\n", n ? n : "?", conv == CONV_SWIFTTAIL ? "swifttailcc" : swift ? "swiftcc" : "C");
+    }
+    guest_invoke(c, g, &a);
+    for (int i = 0; i < 4; i++) fr->i[i] = a.ret[i];
+    if (sret) fr->i[0] = sret;
+    for (int i = 0; i < 4; i++) fr->f[i] = a.fret[i];
+    fr->r12 = a.x21_out;
+    // x86_64 swifttailcc: the callee pops its argument area, which the caller pads to
+    // 16n+8 bytes (8 when every argument is in a register)
+    fr->pop = conv == CONV_SWIFTTAIL ? 8 : 0;
+}
+
+static uint64_t g_nfaults;
+static void report_faults(void) { fprintf(stderr, "a64run: %llu native calls into guest code went through the fault path\n", (unsigned long long)g_nfaults); }
+int bridge_fault(int sig, void *info_, void *uc_) {
+    (void)sig; (void)info_;
+    ucontext_t *uc = uc_;
+    if (!uc || !uc->uc_mcontext) return 0;
+    uint64_t rip = uc->uc_mcontext->__ss.__rip;
+    if (is_guest_text(rip)) {
+        if (g_log_calls) {
+            __atomic_fetch_add(&g_nfaults, 1, __ATOMIC_RELAXED);
+            if (g_log_calls > 1) { const char *n = guest_symbol_at(rip, NULL); fprintf(stderr, "[a64run] fault: native jumped to guest %s\n", n ? n : "?"); }
+        }
+        uc->uc_mcontext->__ss.__r11 = rip;
+        uc->uc_mcontext->__ss.__rip = (uint64_t)a64_fault_entry;
+        return 1;
+    }
+    return guest_fault_handler(sig, info_, uc_);
 }
 
 // ---------------------------------------------------------------- printf engine
@@ -416,6 +632,17 @@ static void bput(Buf *b, const char *s, size_t n) {
     memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
 }
 typedef struct { const uint64_t *p; } VA; // guest va_list: 8-byte slots
+
+// withVaList/getVaList called from guest code at -Onone run in the native x86_64
+// Swift runtime, which builds an x86_64 va_list (a __va_list_tag inside its
+// __VaListBuilder: gp area, fp area, then the overflow words, 176 bytes after the
+// start of the register save area). Such a va_list goes to native code as it is.
+int a64_is_host_va(uint64_t p) {
+    if (!p || (p & 7) || is_guest_text(p)) return 0;
+    const uint32_t *w = (const uint32_t *)p;
+    uint64_t ovf = *(const uint64_t *)(p + 8), save = *(const uint64_t *)(p + 16);
+    return w[0] <= 48 && !(w[0] & 7) && w[1] >= 48 && w[1] <= 176 && !(w[1] & 15) && save && !(save & 7) && ovf == save + 176;
+}
 static uint64_t va_next(VA *va) { return *va->p++; }
 
 static void bfmt(Buf *b, const char *spec, ...) {
@@ -438,6 +665,17 @@ static void guest_format_ex(Buf *out, const char *fmt, VA *va, int allow_m) {
     int saved_errno = errno;
     if (!out->p) { out->cap = 64; out->p = malloc(64); out->p[0] = 0; }
     if (!fmt) { bput(out, "(null)", 6); return; }
+    if (a64_is_host_va((uint64_t)va->p)) {   // a native va_list: let the host format it
+        uint64_t tag[3]; int (*vsn)(char *, size_t, const char *, void *) = (int (*)(char *, size_t, const char *, void *))vsnprintf;
+        memcpy(tag, va->p, sizeof tag);
+        int n = vsn(NULL, 0, fmt, tag);
+        if (n > 0) {
+            char *t = malloc(n + 1); memcpy(tag, va->p, sizeof tag); vsn(t, n + 1, fmt, tag);
+            bput(out, t, n); free(t);
+        }
+        memcpy((void *)va->p, tag, sizeof tag);
+        return;
+    }
     const uint64_t *base = va->p;
     int next = 0, maxused = 0;   // 0-based slot index of the next sequential argument
 #define NEXTARG() (next >= maxused ? (maxused = next + 1) : 0, base[next++])
@@ -904,10 +1142,32 @@ static void h_sigaltstack(CPU *c) {
     if (out) *out = old;
     c->x[0] = 0;
 }
+// SIGSEGV and SIGBUS stay with a64run's own handler (it catches native calls into
+// guest code); the guest's handlers for them are kept here and run from there.
+static struct sigaction g_fault_act[2];   // SIGSEGV, SIGBUS as the guest set them
+static int fault_idx(int sig) { return sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : -1; }
+static int guest_fault_handler(int sig, void *info, void *uc) {
+    if (fault_idx(sig) < 0 || !g_sig_guest[sig]) return 0;
+    sig_dispatch(sig, info, uc);
+    return 1;
+}
 static void h_sigaction(CPU *c) {
     int sig = (int)c->x[0];
     struct sigaction *in = (struct sigaction *)c->x[1], copy, old;
     struct sigaction *outp = (struct sigaction *)c->x[2];
+    int fi = fault_idx(sig);
+    if (fi >= 0) {
+        struct sigaction prev = g_fault_act[fi];
+        if (in) {
+            g_fault_act[fi] = *in;
+            uint64_t h = (uint64_t)in->sa_handler;
+            g_sig_guest[sig] = is_guest_text(h) ? h : 0;
+            g_sig_flags[sig] = in->sa_flags;
+        }
+        if (outp) *outp = prev;
+        c->x[0] = 0;
+        return;
+    }
     uint64_t prev_guest = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
     int prev_flags = (sig > 0 && sig < NSIG) ? g_sig_flags[sig] : 0;
     if (in) {
@@ -1184,6 +1444,7 @@ static const struct CSig *csig_lookup(const char *name) {
 // C++ sret detection, or a marshalling signature from the C signature table.
 static void annotate_host_fn(uint64_t a, const char *name) {
     if (!a) return;
+    if (!strncmp(name, "$s", 2) && !image_for_addr(a)) { Special *s = special_slot(a, 1); s->swift = 1; if (!s->name) s->name = strdup(name); }
     if (is_ctor_dtor(name)) { Special *s = special_slot(a, 1); s->ret_this = 1; if (!s->name) s->name = strdup(name); }
     if (!strncmp(name, "_Z", 2) && !image_for_addr(a)) { Special *s = special_slot(a, 1); s->cxx = 1; if (!s->name) s->name = strdup(name); }
     Special *s0 = special_slot(a, 0);
@@ -1263,12 +1524,72 @@ static void h_dlsym(CPU *c) {
     c->x[0] = a;
 }
 
+// ---------------------------------------------------------------- Swift's __VaListBuilder
+// withVaList and getVaList are inlined into optimized guest code, built against the
+// arm64 stdlib's __VaListBuilder: { alignment @16, count @24, allocated @32,
+// storage @40 }, 48 bytes, a plain array of 8-byte words that is the arm64
+// va_list. The native class has the x86_64 layout (register save areas), so its
+// methods and deinit cannot work on these objects. The guest gets a copy of the
+// native class metadata whose destroy function frees the arm64 storage, and the
+// two non-inlined methods are implemented here.
+enum { VAB_ALIGN = 16, VAB_ALLOCATED = 32, VAB_STORAGE = 40, VAB_SIZE = 48 };
+static void vab_free_storage(void *storage, uint64_t words, uint64_t align) {
+    static void (*slow_dealloc)(void *, size_t, size_t);
+    if (!slow_dealloc) slow_dealloc = (void (*)(void *, size_t, size_t))dlsym(RTLD_DEFAULT, "swift_slowDealloc");
+    if (slow_dealloc) slow_dealloc(storage, words * 8, align ? align - 1 : 7); else free(storage);
+}
+// The heap object destroyer is swiftcc with the object as swiftself (r13).
+void a64_vab_destroy_c(uint8_t *obj) {
+    void *st = *(void **)(obj + VAB_STORAGE);
+    if (st) vab_free_storage(st, *(uint64_t *)(obj + VAB_ALLOCATED), *(uint64_t *)(obj + VAB_ALIGN));
+    static void (*dealloc_obj)(void *, size_t, size_t);
+    if (!dealloc_obj) dealloc_obj = (void (*)(void *, size_t, size_t))dlsym(RTLD_DEFAULT, "swift_deallocObject");
+    dealloc_obj(obj, VAB_SIZE, 7);
+}
+extern void a64_vab_destroy(void);
+__asm__(".text\n.p2align 4\n_a64_vab_destroy:\n    movq %r13, %rdi\n    jmp _a64_vab_destroy_c\n");
+static uint8_t *g_vab_meta;
+static void vab_make_meta(void) {
+    void *(*ma)(uint64_t) = (void *(*)(uint64_t))dlsym(RTLD_DEFAULT, "$ss15__VaListBuilderCMa");
+    if (!ma) return;
+    uint8_t *md = ma(0);                                 // request: complete metadata
+    uint32_t size = *(uint32_t *)(md + 56), apt = *(uint32_t *)(md + 60);   // classSize, classAddressPoint
+    if (!size || apt < 16 || apt > size) return;
+    uint8_t *copy = calloc(1, size); memcpy(copy, md - apt, size);
+    uint8_t *m = copy + apt;
+    *(void **)(m - 16) = (void *)a64_vab_destroy;       // full metadata: destroy, value witnesses, then the class
+    *(uint32_t *)(m + 48) = VAB_SIZE;                    // instance size
+    *(uint16_t *)(m + 52) = 7;                           // instance align mask
+    *(void **)(m + 72) = NULL;                           // ivar destroyer
+    g_vab_meta = m;
+}
+static void h_vab_metadata(CPU *c) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, vab_make_meta);
+    if (!g_vab_meta) { fprintf(stderr, "a64run: cannot set up Swift's __VaListBuilder\n"); exit(127); }
+    c->x[0] = (uint64_t)g_vab_meta; c->x[1] = 0;      // metadata, state: complete
+}
+static void h_vab_va_list(CPU *c) {
+    static uint64_t empty[2];
+    uint64_t st = *(uint64_t *)(c->x[20] + VAB_STORAGE);
+    c->x[0] = st ? st : (uint64_t)empty;
+}
+static void h_vab_dealloc_storage(CPU *c) {
+    vab_free_storage((void *)c->x[1], c->x[0], *(uint64_t *)(c->x[20] + VAB_ALIGN));
+}
+
 void bridge_init(void) {
     fake_region = mmap(NULL, 1 << 22, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     fake_next = 16;
     A64_MAGIC_RET = (uint64_t)fake_region;
     stub_region = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     if (stub_region == MAP_FAILED) { perror("a64run: cannot allocate callback stubs"); exit(127); }
+    xstub_region = mmap(NULL, XSTUB_REGION, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    if (xstub_region == MAP_FAILED) { perror("a64run: cannot allocate callback stubs"); exit(127); }
+    reg_special("$ss15__VaListBuilderCMa", h_vab_metadata);
+    reg_special("$ss15__VaListBuilderC7va_lists03CVaB7PointerVyF", h_vab_va_list);
+    reg_special("$ss15__VaListBuilderC14deallocStorage9wordCount7storageySi_SpySiGtF", h_vab_dealloc_storage);
     objc_bridge_register(reg_special);
     exec_register(reg_special);
+    if (g_log_calls) atexit(report_faults);
 }

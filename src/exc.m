@@ -30,6 +30,20 @@ void a64_hostcall_safe(void *fn, HostCtx *ctx) {
     }
 }
 
+void a64_hostcall_swift_safe(void *fn, HostCtx *ctx) {
+    HostCtx *volatile vctx = ctx;
+    @try {
+        a64_hostcall_swift(fn, ctx);
+    } @catch (id e) {
+        pending_exc = [e retain];
+        HostCtx *x = vctx;
+        x->rax = x->rdx = x->xmm0 = x->xmm1 = x->rcx = x->r8 = x->xmm2 = x->xmm3 = 0;
+        x->r12_out = x->r12;
+    } @catch (...) {
+        pending_cxx = 1;
+    }
+}
+
 // --------------------------------------------------------------- guest-side exception objects
 #define OBJC_EXC_CLASS 0x4136344f424a4300ull   // "A64OBJC\0" (any non-C++ class works)
 #define CXX_EXC_CLASS  0x434c4e47432b2b00ull   // "CLNGC++\0"

@@ -12,6 +12,7 @@
 #include <mach-o/fat.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
+#include <mach-o/nlist.h>
 
 Image *g_images[64];
 int g_nimages;
@@ -230,6 +231,163 @@ static void do_bind(Image *im, uint64_t *segaddr, const uint8_t *p, const uint8_
     }
 }
 
+// ---------------------------------------------------------------- symbol table
+// Defined symbols (local ones too), sorted by address: tells native->guest calls
+// whether the target is a Swift function (swiftcc) or a C/ObjC one.
+static int cmp_sym(const void *a, const void *b) {
+    const struct { uint64_t a; const char *n; } *x = a, *y = b;
+    return x->a < y->a ? -1 : x->a > y->a;
+}
+static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static void load_symbols(Image *im, const uint8_t *m, const struct symtab_command *st) {
+    const struct nlist_64 *nl = (const void *)(m + st->symoff);
+    const char *strs = (const char *)m + st->stroff;
+    struct { uint64_t a; const char *n; } *tmp = malloc(sizeof *tmp * (st->nsyms + 1));
+    int n = 0;
+    for (uint32_t i = 0; i < st->nsyms; i++) {
+        if (nl[i].n_type & N_STAB) continue;
+        if ((nl[i].n_type & N_TYPE) != N_SECT) continue;
+        const char *name = strs + nl[i].n_un.n_strx;
+        if (!name[0] || !strncmp(name, "ltmp", 4) || !strncmp(name, "l_", 2) || !strncmp(name, "L", 1)) continue;
+        tmp[n].a = nl[i].n_value + im->slide; tmp[n].n = name; n++;
+    }
+    qsort(tmp, n, sizeof *tmp, cmp_sym);
+    im->sym_addr = malloc(sizeof(uint64_t) * (n + 1)); im->sym_name = malloc(sizeof(char *) * (n + 1));
+    for (int i = 0; i < n; i++) { im->sym_addr[i] = tmp[i].a; im->sym_name[i] = tmp[i].n; }
+    im->nsyms = n;
+    // Async function pointers (<name>Tu: a relative pointer to the function and its
+    // context size). Native code only reaches a guest async function through one,
+    // so their targets are the functions that use the swifttailcc convention.
+    int na = 0;
+    for (int i = 0; i < n; i++) {
+        const char *s = tmp[i].n; size_t l = strlen(s);
+        if (l > 5 && !strncmp(s, "_$s", 3) && !strcmp(s + l - 2, "Tu")) tmp[na++].a = tmp[i].a;
+    }
+    im->async_fn = malloc(sizeof(uint64_t) * (na + 1)); im->nasync = 0;
+    for (int i = 0; i < na; i++) {
+        uint64_t afp = tmp[i].a;
+        uint64_t f = afp + (int64_t)*(const int32_t *)afp;
+        if (f >= im->text_lo && f < im->text_hi) im->async_fn[im->nasync++] = f;
+    }
+    qsort(im->async_fn, im->nasync, sizeof(uint64_t), cmp_u64);
+    free(tmp);
+}
+int guest_fn_is_async(uint64_t g) {
+    Image *im = image_for_addr(g);
+    if (!im || !im->nasync) return 0;
+    int lo = 0, hi = im->nasync - 1;
+    while (lo <= hi) { int mid = (lo + hi) / 2; if (im->async_fn[mid] == g) return 1; if (im->async_fn[mid] < g) lo = mid + 1; else hi = mid - 1; }
+    return 0;
+}
+
+const char *guest_symbol_at(uint64_t a, uint64_t *start) {
+    Image *im = image_for_addr(a);
+    if (!im || !im->nsyms) return NULL;
+    int lo = 0, hi = im->nsyms - 1, best = -1;
+    while (lo <= hi) { int mid = (lo + hi) / 2; if (im->sym_addr[mid] <= a) { best = mid; lo = mid + 1; } else hi = mid - 1; }
+    if (best < 0) return NULL;
+    if (start) *start = im->sym_addr[best];
+    return im->sym_name[best];
+}
+
+// ---------------------------------------------------------------- Swift metadata
+// dyld tells the native Swift runtime about every image it loads; it never sees
+// guest images, so hand their protocol, conformance and type records over directly.
+static Range sect_range(Image *im, const char *seg, const char *sect) {
+    const struct mach_header_64 *mh = (const void *)im->header;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        if (((const struct load_command *)lc)->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *sg = (const void *)lc;
+        if (strncmp(sg->segname, seg, 16)) continue;
+        const struct section_64 *sc = (const void *)(sg + 1);
+        for (uint32_t k = 0; k < sg->nsects; k++, sc++)
+            if (!strncmp(sc->sectname, sect, 16)) return (Range){ sc->addr + im->slide, sc->addr + im->slide + sc->size };
+    }
+    return (Range){ 0, 0 };
+}
+// Native Swift code calls into guest types mostly through protocol witness
+// tables and value witness tables. Point their entries at native stubs, so these
+// calls avoid the fault path (bridge_fault), which costs a signal each time.
+static int is_witness_fn(const char *n) {
+    size_t l = strlen(n);
+    if (!strncmp(n, "___swift_memcpy", 15) || !strncmp(n, "___swift_noop", 13)) return 1;
+    if (strncmp(n, "_$s", 3) || l < 6) return 0;
+    if (!strcmp(n + l - 2, "TW")) return 1;                           // protocol witness thunk
+    const char *t = n + l - 4;                                         // value witness: <type>[VOC]w??
+#define ALPHA(ch) (((ch) >= 'a' && (ch) <= 'z') || ((ch) >= 'A' && (ch) <= 'Z'))
+    return (t[0] == 'V' || t[0] == 'O' || t[0] == 'C') && t[1] == 'w' && ALPHA(t[2]) && ALPHA(t[3]);
+#undef ALPHA
+}
+static void stub_witnesses(Image *im) {
+    const struct mach_header_64 *mh = (const void *)im->header;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    int n = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        if (((const struct load_command *)lc)->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *sg = (const void *)lc;
+        if (strncmp(sg->segname, "__DATA", 6) && strncmp(sg->segname, "__AUTH", 6)) continue;
+        uint64_t *w = (uint64_t *)(sg->vmaddr + im->slide);
+        for (uint64_t k = 0; k < sg->vmsize / 8; k++) {
+            uint64_t v = w[k], start;
+            if (v < im->text_lo || v >= im->text_hi || !is_guest_text(v)) continue;
+            const char *name = guest_symbol_at(v, &start);
+            if (name && start == v && is_witness_fn(name)) { w[k] = bridge_any_stub(v); n++; }
+        }
+    }
+    if (g_log_calls) fprintf(stderr, "a64run: %d witness entries of %s get native stubs\n", n, im->path);
+}
+
+// Conformances to resilient protocols (all of the standard library's) have no
+// static witness table: the runtime builds one from the conformance descriptor's
+// "resilient witnesses", relative pointers in __TEXT. Repoint those at native stubs
+// when one is within reach of a 32-bit offset.
+static int rel_to_stub(int32_t *field) {
+    uint64_t target = (uint64_t)field + (int64_t)*field;
+    if (!is_guest_text(target)) return 0;
+    uint64_t stub = bridge_any_stub(target);
+    int64_t d = (int64_t)(stub - (uint64_t)field);
+    if (stub == target || d != (int32_t)d) return 0;
+    *field = (int32_t)d;
+    return 1;
+}
+static int stub_resilient_witnesses(Image *im) {
+    Range r = sect_range(im, "__TEXT", "__swift5_proto");
+    int n = 0;
+    for (uint64_t a = r.lo; a + 4 <= r.hi; a += 4) {
+        const uint8_t *d = (const uint8_t *)(a + (int64_t)*(int32_t *)a);   // ProtocolConformanceDescriptor
+        uint32_t flags = *(const uint32_t *)(d + 12);
+        if (!(flags & (1u << 16))) continue;                                   // HasResilientWitnesses
+        if (flags >> 24) continue;                                             // conditional pack shapes: layout not handled
+        uint64_t off = 16;
+        if (flags & (1u << 6)) off += 4;                                       // retroactive context
+        off += ((flags >> 8) & 0xff) * 12;                                     // conditional requirements
+        uint32_t nw = *(const uint32_t *)(d + off); off += 4;
+        for (uint32_t i = 0; i < nw; i++, off += 8) n += rel_to_stub((int32_t *)(d + off + 4));
+    }
+    return n;
+}
+
+void swift_register_image(Image *im) {
+    if (!im->is_swift) return;
+    stub_witnesses(im);
+    int nr = stub_resilient_witnesses(im);
+    if (g_log_calls) fprintf(stderr, "a64run: %d resilient witnesses of %s get native stubs\n", nr, im->path);
+    static const struct { const char *sect, *fn; } regs[] = {
+        { "__swift5_protos", "swift_registerProtocols" },
+        { "__swift5_proto", "swift_registerProtocolConformances" },
+        { "__swift5_types", "swift_registerTypeMetadataRecords" },
+        { "__swift5_types2", "swift_registerTypeMetadataRecords" },
+    };
+    for (size_t i = 0; i < sizeof regs / sizeof *regs; i++) {
+        Range r = sect_range(im, "__TEXT", regs[i].sect);
+        if (!r.lo || r.hi <= r.lo) continue;
+        void (*fn)(const void *, const void *) = (void (*)(const void *, const void *))dlsym(RTLD_DEFAULT, regs[i].fn);
+        if (!fn) { if (g_log_calls) fprintf(stderr, "a64run: host Swift runtime has no %s\n", regs[i].fn); continue; }
+        fn((const void *)r.lo, (const void *)r.hi);
+    }
+}
+
 // ---------------------------------------------------------------- loader
 static const uint8_t *pick_slice(const uint8_t *file, size_t len, size_t *slen) {
     uint32_t magic = *(const uint32_t *)file;
@@ -360,6 +518,7 @@ Image *macho_load(const char *path, Image *loader) {
     uint64_t segaddr[64] = {0}; int nseg = 0;
     const struct linkedit_data_command *chained = NULL, *exports = NULL;
     const struct dyld_info_command *dinfo = NULL;
+    const struct symtab_command *symtab = NULL;
     uint64_t entryoff = 0; int has_main = 0;
     int reexport_ord[256]; int nre = 0;
 
@@ -384,6 +543,7 @@ Image *macho_load(const char *path, Image *loader) {
                 if (type == S_THREAD_LOCAL_ZEROFILL) { if (!im->tlv_init) im->tlv_init = a; im->tlv_total_len += sec->size; }
                 if (!strcmp(sec->sectname, "__eh_frame")) { im->eh_frame = a; im->eh_frame_len = sec->size; }
                 if (!strcmp(sec->sectname, "__unwind_info")) { im->unwind_info = a; im->unwind_info_len = sec->size; }
+                if (!strncmp(sec->sectname, "__swift5_", 9)) im->is_swift = 1;
             }
             break;
         }
@@ -409,10 +569,12 @@ Image *macho_load(const char *path, Image *loader) {
         case 0x80000033: exports = (const void *)lc; break; // LC_DYLD_EXPORTS_TRIE
         case LC_DYLD_INFO: case LC_DYLD_INFO_ONLY: dinfo = (const void *)lc; break;
         case LC_MAIN: entryoff = ((const struct entry_point_command *)lc)->entryoff; has_main = 1; break;
+        case LC_SYMTAB: symtab = (const void *)lc; break;
         }
     }
     (void)reexport_ord;
     if (!im->header) im->header = (uint64_t)im->map;
+    if (symtab) load_symbols(im, m, symtab);
     if (has_main) im->entry = im->header + entryoff;
     if (exports) { im->trie = m + exports->dataoff; im->trie_size = exports->datasize; }
     else if (dinfo && dinfo->export_size) { im->trie = m + dinfo->export_off; im->trie_size = dinfo->export_size; }
@@ -472,6 +634,7 @@ void macho_run_initializers(Image *im, CPU *c, int argc, char **argv, char **env
     im->inited = 1;
     for (int d = 0; d < im->ndylibs; d++)
         if (im->dylib_images[d]) macho_run_initializers(im->dylib_images[d], c, argc, argv, envp, apple, progvars);
+    swift_register_image(im);
     objc_register_image(im, c);
     for (int i = 0; i < im->ninits; i++) {
         GuestArgs a; memset(&a, 0, sizeof a);

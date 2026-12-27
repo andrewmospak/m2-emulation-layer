@@ -30,6 +30,7 @@ objc-tests:
 check: build/a64run tests objc-tests
 	@./tests/run.sh
 	@./tests/objc/run.sh
+	@if command -v swiftc >/dev/null 2>&1; then ./tests/swift/run.sh; else echo "swift tests skipped (no swiftc)"; fi
 
 install: build/a64run
 	install -m 755 build/a64run /usr/local/bin/a64run

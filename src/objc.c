@@ -13,6 +13,7 @@
 
 uint64_t abi_guest_for_stub(uint64_t h);
 extern void objc_msgSendSuper2(void);
+extern Class objc_readClassPair(Class cls, const void *image_info);
 extern void objc_msgSendSuper2_stret(void);
 
 // ---------------------------------------------------------------- guest metadata layouts (64-bit)
@@ -153,10 +154,78 @@ static Protocol *realize_proto(uint64_t gp) {
     return proto;
 }
 
+// Swift classes: their metadata embeds the Objective-C class object, and Swift
+// code (and the native Swift runtime) refers to it by identity, also through
+// relative pointers in __TEXT. So they are not copied: the native Objective-C
+// runtime reads them in place, as it does for Swift's own runtime-built classes.
+// Their IMPs stay guest code; native objc_msgSend reaching one faults into the
+// interpreter (bridge_fault).
+#define FAST_IS_SWIFT_LEGACY 1
+#define FAST_IS_SWIFT_STABLE 2
+static int is_swift_class(uint64_t gc) { return image_for_addr(gc) && (((gclass_t *)gc)->data & (FAST_IS_SWIFT_LEGACY | FAST_IS_SWIFT_STABLE)); }
+static void native_protolist(uint64_t plist) {
+    if (!plist) return;
+    uint64_t n = *(uint64_t *)plist;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t *e = &((uint64_t *)plist)[1 + i];
+        Protocol *p = realize_proto(*e); if (p) *e = (uint64_t)p;
+    }
+}
+// The IMPs of a Swift class get the same signature-aware stubs as copied classes
+// (struct arguments such as NSRect differ between the two ABIs). A relative method
+// list cannot point outside its image, so it is replaced by an absolute copy.
+static uint64_t native_imps(uint64_t list) {
+    if (!list) return 0;
+    glist_t *l = (glist_t *)list;
+    uint32_t flags = l->entsizeAndFlags, ent = flags & 0xfffc;
+    uint8_t *e = (uint8_t *)(l + 1);
+    if (!(flags & 0x80000000)) {
+        for (uint32_t i = 0; i < l->count; i++, e += ent) {
+            uint64_t *w = (uint64_t *)e;
+            if (is_guest_text(w[2])) w[2] = (uint64_t)imp_for(w[2], (const char *)w[1]);
+        }
+        return list;
+    }
+    glist_t *nl = calloc(1, sizeof *nl + (size_t)l->count * 24);
+    nl->entsizeAndFlags = 24; nl->count = l->count;
+    uint64_t *out = (uint64_t *)(nl + 1);
+    for (uint32_t i = 0; i < l->count; i++, e += ent, out += 3) {
+        int32_t *r = (int32_t *)e;
+        uint64_t selref = (uint64_t)&r[0] + r[0];
+        const char *name = (flags & 0x40000000) ? (const char *)selref : *(const char **)selref;
+        const char *types = (const char *)((uint64_t)&r[1] + r[1]);
+        uint64_t imp = r[2] ? (uint64_t)&r[2] + r[2] : 0;
+        out[0] = (uint64_t)sel_registerName(name); out[1] = (uint64_t)types; out[2] = (uint64_t)imp_for(imp, types);
+    }
+    return (uint64_t)nl;
+}
+static Class realize_class(Image *im, uint64_t gc);
+static Class realize_swift_class(Image *im, uint64_t gc) {
+    gclass_t *g = (gclass_t *)gc, *gm = (gclass_t *)g->isa;
+    map_put(gc, gc); map_put((uint64_t)gm, (uint64_t)gm);
+    if (g->superclass) {
+        Class super = realize_class(im, g->superclass);
+        if ((uint64_t)super != g->superclass) { g->superclass = (uint64_t)super; gm->superclass = (uint64_t)object_getClass((id)super); }
+        // the superclass must be realized (objc_readClassPair checks); +class does it
+        ((id (*)(id, SEL))objc_msgSend)((id)super, sel_registerName("class"));
+    }
+    if (image_for_addr(gm->isa) && map_get(gm->isa)) gm->isa = map_get(gm->isa); // root metaclass copied from guest ObjC
+    gclass_ro_t *ro = (gclass_ro_t *)(g->data & DATA_MASK), *mro = (gclass_ro_t *)(gm->data & DATA_MASK);
+    native_protolist(ro->baseProtocols);
+    native_protolist(mro->baseProtocols);
+    ro->baseMethods = native_imps(ro->baseMethods);
+    mro->baseMethods = native_imps(mro->baseMethods);
+    static const uint32_t image_info[2] = { 0, 0 };
+    Class r = objc_readClassPair((Class)gc, image_info);
+    if (r != (Class)gc && g_log_calls) fprintf(stderr, "a64run: objc_readClassPair(%s) failed\n", (const char *)ro->name);
+    return (Class)gc;
+}
+
 static Class realize_class(Image *im, uint64_t gc) {
     if (!gc) return Nil;
     if (!image_for_addr(gc)) return (Class)gc; // native class (bound by fixups)
     uint64_t h = map_get(gc); if (h) return (Class)h;
+    if (is_swift_class(gc)) return realize_swift_class(im, gc);
     gclass_t *g = (gclass_t *)gc;
     gclass_ro_t *ro = (gclass_ro_t *)(g->data & DATA_MASK);
     gclass_t *gm = (gclass_t *)g->isa;
@@ -259,13 +328,14 @@ void objc_register_image(Image *im, CPU *c) {
             uint64_t v = w[k];
             if (!in_image(im, v)) continue;
             uint64_t h = map_get(v);
-            if (h) w[k] = h;
+            if (h && h != v) w[k] = h;
         }
     }
     // +load methods
     Sect nl = find_sect(im, "__objc_nlclslist");
     for (uint64_t o = 0; o < nl.size; o += 8) {
         uint64_t gc = *(uint64_t *)(nl.addr + o);
+        if (map_get(gc) == gc) continue;     // Swift class read in place (no +load)
         Class cls = (Class)(map_get(gc) ? map_get(gc) : gc);
         gclass_t *g = (gclass_t *)gc; gclass_t *gm = (gclass_t *)g->isa;
         if (!in_image(im, (uint64_t)gm)) { // metaclass pointer was repointed; look the guest one up again
@@ -315,7 +385,7 @@ static Sig *method_sig(Class cls, SEL sel) {
 // x86_64 va_list whose register areas are "used up", so every va_arg reads the
 // next 8-byte slot of the overflow area - exactly the arm64 stack layout.
 typedef struct { uint32_t gp_offset, fp_offset; void *overflow, *reg_save; } x86_va;
-static x86_va *make_va(x86_va *va, uint64_t slots) { va->gp_offset = 48; va->fp_offset = 176; va->overflow = (void *)slots; va->reg_save = NULL; return va; }
+static x86_va *make_va(x86_va *va, uint64_t slots) { if (a64_is_host_va(slots)) return (x86_va *)slots; va->gp_offset = 48; va->fp_offset = 176; va->overflow = (void *)slots; va->reg_save = NULL; return va; }
 
 static uint64_t call_ints(void *fn, const uint64_t *args, int n) {
     HostCtx ctx; memset(&ctx, 0, sizeof ctx);
@@ -377,12 +447,19 @@ static int handle_variadic(CPU *c, id self, SEL sel) {
     return 0;
 }
 
+// guest code behind an IMP: one of our stubs, or (Swift classes) the guest function itself
+static uint64_t guest_imp(uint64_t imp) {
+    uint64_t g = abi_guest_for_stub(imp);
+    if (!g && is_guest_text(imp)) g = imp;
+    return g;
+}
+
 static void zero_ret(CPU *c) { c->x[0] = c->x[1] = 0; for (int i = 0; i < 4; i++) memset(&c->vr[i], 0, 16); }
 
 // returns 1 if the call was redirected into guest code (pc already set)
 static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, void *host_fn_stret) {
     IMP imp = class_getMethodImplementation(lookup, sel);
-    uint64_t g = abi_guest_for_stub((uint64_t)imp);
+    uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)self; c->pc = g; return 1; }   // guest method: run it directly
     if (handle_variadic(c, self, sel)) return 0;
     Sig *s = method_sig(lookup, sel);
@@ -412,7 +489,7 @@ static void h_objc_msgSendSuper2(CPU *c) { // cls = current class; lookup starts
     for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_ptr(c->x[i]);
     Class lookup = class_getSuperclass(s->cls);
     IMP imp = class_getMethodImplementation(lookup, (SEL)c->x[1]);
-    uint64_t g = abi_guest_for_stub((uint64_t)imp);
+    uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)s->receiver; c->pc = g; return; }
     send_common(c, s->receiver, (SEL)c->x[1], lookup, (void *)objc_msgSendSuper2, (void *)objc_msgSendSuper2_stret);
 }
@@ -420,7 +497,7 @@ static void h_objc_msgSendSuper(CPU *c) { // cls = superclass itself
     struct gsuper *s = (struct gsuper *)c->x[0];
     for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_ptr(c->x[i]);
     IMP imp = class_getMethodImplementation(s->cls, (SEL)c->x[1]);
-    uint64_t g = abi_guest_for_stub((uint64_t)imp);
+    uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)s->receiver; c->pc = g; return; }
     Sig *sg = method_sig(s->cls, (SEL)c->x[1]);
     if (sg) { abi_call_host(c, (uint64_t)(abi_sig_ret_in_memory(sg) ? (void *)objc_msgSendSuper_stret : (void *)objc_msgSendSuper), sg, -1); return; }
@@ -442,6 +519,33 @@ static void h_CFStringAppendFormatAndArguments(CPU *c) { x86_va va; CFStringAppe
 // methods taking a va_list from the guest: initWithFormat:arguments: etc. are handled by
 // wrapping the guest va_list in send_common? They arrive as plain pointers; fix the common ones:
 static void h_objc_msgSend_va_fix(CPU *c) { (void)c; }
+
+// NSProcessInfo read a64run's own arguments at start-up: give it the guest's.
+static id g_guest_args;
+static id guest_arguments(id self, SEL cmd) { (void)self; (void)cmd; return g_guest_args; }
+void objc_set_process_arguments(char **argv, int argc) {
+    Class pic = objc_getClass("NSProcessInfo"), strc = objc_getClass("NSString"), arrc = objc_getClass("NSMutableArray");
+    if (!pic || !strc || !arrc) return;
+    id (*send0)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    id (*send1)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+    id (*sendc)(id, SEL, const char *) = (id (*)(id, SEL, const char *))objc_msgSend;
+    BOOL (*resp)(id, SEL, SEL) = (BOOL (*)(id, SEL, SEL))objc_msgSend;
+    id pool = send0(send0((id)objc_getClass("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+    id pi = send0((id)pic, sel_registerName("processInfo"));
+    id arr = send0((id)arrc, sel_registerName("array"));
+    for (int i = 0; i < argc; i++) {
+        id s = sendc((id)strc, sel_registerName("stringWithUTF8String:"), argv[i]);
+        if (s) send1(arr, sel_registerName("addObject:"), s);
+    }
+    // no setter on current Foundation: answer -arguments for the process-info object's class
+    g_guest_args = send0(arr, sel_registerName("copy"));
+    class_replaceMethod(object_getClass(pi), sel_registerName("arguments"), (IMP)guest_arguments, "@@:");
+    const char *base = strrchr(argv[0], '/');
+    id name = sendc((id)strc, sel_registerName("stringWithUTF8String:"), base ? base + 1 : argv[0]);
+    if (name && resp(pi, sel_registerName("respondsToSelector:"), sel_registerName("setProcessName:")))
+        send1(pi, sel_registerName("setProcessName:"), name);
+    send0(pool, sel_registerName("drain"));
+}
 
 void objc_bridge_register(void (*reg)(const char *name, void (*fn)(CPU *))) {
     reg("objc_msgSend", h_objc_msgSend);

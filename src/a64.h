@@ -43,8 +43,10 @@ typedef struct {
     uint64_t stk[64];   // stack argument area (bytes as 8-byte words)
     int nstk;           // number of 8-byte words in stk
     uint64_t x8;        // indirect result pointer
-    uint64_t ret[2];    // x0, x1
+    uint64_t ret[4];    // x0-x3
     uint64_t fret[4];   // d0-d3
+    uint64_t x20, x21, x22; // swiftself, swifterror, swift async context
+    uint64_t x21_out;   // swifterror after the call
 } GuestArgs;
 
 // Native x86_64 call frame for a64_hostcall (offsets are used by hostcall.S)
@@ -54,8 +56,13 @@ typedef struct {
     uint64_t nstk;      // @112
     uint64_t rax, rdx, xmm0, xmm1; // @120 @128 @136 @144
     uint64_t stk[64];   // @152
+    // a64_hostcall_swift only: swiftcc registers in, extra results out
+    uint64_t r12, r13, r14, rax_in;      // @664 @672 @680 @688  (swifterror, swiftself, async ctx, indirect result)
+    uint64_t rcx, r8, xmm2, xmm3, r12_out; // @696 @704 @712 @720 @728
 } HostCtx;
 void a64_hostcall(void *fn, HostCtx *ctx);
+void a64_hostcall_swift(void *fn, HostCtx *ctx);       // also passes/returns the swiftcc registers
+void a64_hostcall_swift_safe(void *fn, HostCtx *ctx);  // ... catching native exceptions
 
 // ---- abi.c: signature-driven marshalling between AAPCS64 (Apple) and SysV x86_64
 typedef struct Sig Sig;
@@ -86,6 +93,8 @@ void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a);
 uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 uint64_t bridge_resolve(const char *name, const char *libpath, int weak);
 uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr);
+uint64_t bridge_any_stub(uint64_t gaddr);      // native entry for a guest function, C or Swift convention by symbol
+uint64_t bridge_guest_for_stub(uint64_t h);    // guest function behind any of our stubs (0 if none)
 
 // ---- exec.c: guest exec/posix_spawn of arm64-only programs (run them under a64run)
 void exec_set_self(const char *path);        // host path of the a64run executable
@@ -111,6 +120,9 @@ typedef struct Image {
     char *rpaths[32]; int nrpaths;
     uint64_t eh_frame, eh_frame_len, unwind_info, unwind_info_len;
     int is_dylib, inited;
+    int is_swift;                 // has __swift5_* sections
+    uint64_t *sym_addr; const char **sym_name; int nsyms; // defined symbols, sorted by address
+    uint64_t *async_fn; int nasync; // targets of the image's async function pointers, sorted
 } Image;
 
 extern Image *g_images[64];
@@ -126,3 +138,9 @@ Image *image_for_addr(uint64_t a);
 
 extern int g_trace, g_log_calls;
 void objc_register_image(Image *im, CPU *c);
+void objc_set_process_arguments(char **argv, int argc);
+const char *guest_symbol_at(uint64_t a, uint64_t *start); // nearest symbol at or below a guest address
+int guest_fn_is_async(uint64_t g);
+int a64_is_host_va(uint64_t p);      // an x86_64 va_list built by the native Swift runtime (withVaList)?   // target of a Swift async function pointer (swifttailcc)?
+void swift_register_image(Image *im);
+int bridge_fault(int sig, void *info, void *uc);   // 1 if a host signal was a native jump into guest code (handled)

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <mach/mach_time.h>
+#include <signal.h>
 
 #define BITS(x, hi, lo) (((x) >> (lo)) & ((1ull << ((hi) - (lo) + 1)) - 1))
 #define BIT(x, n) (((x) >> (n)) & 1)
@@ -285,6 +286,22 @@ static void exec_system(CPU *c, uint32_t in, uint64_t pc) {
 }
 
 // ---------------------------------------------------------------- branches
+// BRK / HLT: __builtin_trap() and Swift runtime checks. As on Apple silicon the
+// process gets SIGTRAP; a guest handler that returns re-runs the trap.
+// The location is only printed with A64RUN_LOG: real hardware prints nothing.
+static __attribute__((noinline, cold)) void guest_trap(CPU *c, uint32_t in, uint64_t pc) {
+    if (g_log_calls) {
+        Image *im = image_for_addr(pc); uint64_t start = 0;
+        const char *fn = guest_symbol_at(pc, &start);
+        fprintf(stderr, "a64run: guest trap (brk #0x%x) at pc=0x%llx", (unsigned)BITS(in, 20, 5), (unsigned long long)pc);
+        if (im) fprintf(stderr, " (%s +0x%llx", strrchr(im->path, '/') ? strrchr(im->path, '/') + 1 : im->path, (unsigned long long)(pc - im->header));
+        if (im && fn) fprintf(stderr, ", in %s+0x%llx", fn, (unsigned long long)(pc - start));
+        fprintf(stderr, "%s\n", im ? ")" : "");
+    }
+    raise(SIGTRAP);
+    c->pc = pc;
+}
+
 static void exec_branch(CPU *c, uint32_t in, uint64_t pc) {
     uint32_t top6 = in >> 26;
     if (top6 == 0x05) { c->pc = pc + sext(BITS(in, 25, 0) << 2, 28); return; }                         // B
@@ -314,10 +331,7 @@ static void exec_branch(CPU *c, uint32_t in, uint64_t pc) {
     }
     if ((in >> 24) == 0xd4) {                                                                            // exceptions
         int opc = BITS(in, 23, 21);
-        if (opc == 1 || opc == 2) { // BRK / HLT -> __builtin_trap()
-            fprintf(stderr, "a64run: guest executed a trap (brk #0x%x) - the program crashed itself\n", (unsigned)BITS(in, 20, 5));
-            a64_fatal_insn(c, in, pc, "guest trap");
-        }
+        if (opc == 1 || opc == 2) { guest_trap(c, in, pc); return; } // BRK / HLT
         if (opc == 0) a64_fatal_insn(c, in, pc, "direct system call (svc) is not supported");
     }
     if ((in >> 22) == 0x354) { exec_system(c, in, pc); return; }
