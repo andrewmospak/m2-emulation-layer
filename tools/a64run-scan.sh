@@ -57,6 +57,19 @@ echo $$ > "$lock/pid"
 work="$(mktemp -d "${TMPDIR:-/tmp}/a64run-scan.XXXXXX")"
 trap 'rm -rf "$work" "$lock"' EXIT
 
+# Run a command, giving up after $1 seconds (status 124), like coreutils timeout.
+limited() {
+	local secs="$1"; shift
+	local flag; flag="$(mktemp "${TMPDIR:-/tmp}/a64run-lim.XXXXXX")"; rm -f "$flag"
+	"$@" & local cpid=$!
+	( sleep "$secs"; : > "$flag"; kill -TERM "$cpid" 2>/dev/null; sleep 1; kill -KILL "$cpid" 2>/dev/null ) & local wpid=$!
+	wait "$cpid" 2>/dev/null; local st=$?
+	kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+	if [ -e "$flag" ]; then rm -f "$flag"; return 124; fi
+	return $st
+}
+skipped_dirs=()
+
 # 1. Every .app in the watched folders, plus the fallback wrapper folder.
 : > "$work/apps"
 : > "$work/denied"
@@ -66,9 +79,14 @@ for spec in "${specs[@]}"; do
 	case "$spec" in *:[0-9]) d="${spec%:*}"; depth="${spec##*:}" ;; esac
 	d="${d%/}"; [ -n "$d" ] || d=/
 	[ -d "$d" ] || continue
-	find "$d" -mindepth 1 -maxdepth $((depth + 1)) \
+	# A folder behind a privacy prompt nobody has answered yet blocks its reader
+	# until the prompt is answered; skip it this round instead of stalling the
+	# whole scan (the other folders, /Applications included, still get done).
+	if ! limited 15 find "$d" -mindepth 1 -maxdepth $((depth + 1)) \
 		\( -name '.*' -prune \) -o \( -name '*.app' -type d -prune -print \) \
-		>> "$work/apps" 2>> "$work/denied"
+		>> "$work/apps" 2>> "$work/denied"; then
+		[ $? = 124 ] && { echo "find: $d: waiting for permission" >> "$work/denied"; skipped_dirs+=("$d"); }
+	fi
 done
 sort -u "$work/apps" -o "$work/apps"
 
@@ -164,6 +182,15 @@ for app in "${ARMS[@]}"; do
 	if [ -z "$keep" ]; then
 		dir="$(dirname "$app")"
 		[ -w "$dir" ] || { dir="$ALT"; mkdir -p "$ALT"; }
+		# Two same-named apps in unwritable folders would share one fallback
+		# wrapper name and overwrite each other on every scan; first one wins.
+		t="$dir/$name (a64run).app"
+		if a64_is_wrapper "$t"; then
+			s="$(a64_wrapper_source "$t")"
+			if [ "$s" != "$app" ] && [ -e "$s" ]; then
+				err "no wrapper for \"$app\": \"$t\" is already the wrapper of \"$s\""; continue
+			fi
+		fi
 		if make_wrapper "$app" "$dir"; then
 			log "created \"$out\" for \"$app\""; created=$((created + 1))
 		fi
@@ -188,9 +215,10 @@ gone() {
 	[ -n "$s" ] || return 1
 	[ -e "$s" ] && return 1
 	case "$s" in /Volumes/*) p="${s#/Volumes/}"; [ -d "/Volumes/${p%%/*}" ] || return 1 ;; esac
+	for p in "${skipped_dirs[@]}"; do case "$s" in "$p"/*) return 1 ;; esac; done
 	p="$(dirname "$s")"
 	while [ ! -e "$p" ] && [ "$p" != / ]; do p="$(dirname "$p")"; done
-	ls "$p" > /dev/null 2>&1
+	limited 15 ls "$p" > /dev/null 2>&1
 }
 for i in "${!W_PATH[@]}"; do
 	[ "${W_USED[$i]}" = 1 ] && continue
