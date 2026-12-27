@@ -364,6 +364,12 @@ static pthread_mutex_t sigc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static Sig *method_sig(Class cls, SEL sel) {
     uint64_t h = (((uint64_t)cls * 31) ^ (uint64_t)sel) * 0x9E3779B97F4A7C15ull >> 48;
+    // lock-free lookup: an entry's fields are written before `known` (release), never changed after
+    for (int i = 0; i < SIGC_CAP; i++) {
+        SigEnt *e = &sigc[(h + i) & (SIGC_CAP - 1)];
+        if (!__atomic_load_n(&e->known, __ATOMIC_ACQUIRE)) break;
+        if (e->cls == cls && e->sel == sel) return e->sig;
+    }
     pthread_mutex_lock(&sigc_lock);
     for (int i = 0; i < SIGC_CAP; i++) {
         SigEnt *e = &sigc[(h + i) & (SIGC_CAP - 1)];
@@ -373,7 +379,7 @@ static Sig *method_sig(Class cls, SEL sel) {
             const char *types = m ? method_getTypeEncoding(m) : NULL;
             Sig *s = types ? sig_parse(types) : NULL;
             if (s && !abi_needs_marshal(s)) s = NULL;
-            e->cls = cls; e->sel = sel; e->sig = s; e->known = 1;
+            e->cls = cls; e->sel = sel; e->sig = s; __atomic_store_n(&e->known, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&sigc_lock);
             return s;
         }
@@ -401,7 +407,22 @@ static uint64_t send2(id self, const char *sel, uint64_t a, uint64_t b) {
 }
 
 // Variadic methods put their variable arguments on the stack on arm64.
+static const char *const g_vnames[] = { "stringWithFormat:", "localizedStringWithFormat:", "initWithFormat:",
+    "initWithFormat:locale:", "appendFormat:", "stringByAppendingFormat:", "raise:format:", "predicateWithFormat:",
+    // every selector handle_variadic knows must be listed here (the nil-terminated lists below too)
+    "arrayWithObjects:", "initWithObjects:", "setWithObjects:", "orderedSetWithObjects:",
+    "dictionaryWithObjectsAndKeys:", "initWithObjectsAndKeys:", "addObjects:" };
+#define NVSEL (int)(sizeof g_vnames / sizeof *g_vnames)
+static SEL g_vsel[NVSEL]; static int g_vsel_ready;
 static int handle_variadic(CPU *c, id self, SEL sel) {
+    // selectors are unique: compare pointers before looking at names (this runs on every send)
+    if (!__atomic_load_n(&g_vsel_ready, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < NVSEL; i++) g_vsel[i] = sel_registerName(g_vnames[i]);
+        __atomic_store_n(&g_vsel_ready, 1, __ATOMIC_RELEASE);
+    }
+    int known = 0;
+    for (int i = 0; i < NVSEL; i++) if (sel == g_vsel[i]) known = 1;
+    if (!known) return 0;
     const char *n = sel_getName(sel);
     uint64_t sp = c->sp; x86_va va;
     if (!strcmp(n, "stringWithFormat:") || !strcmp(n, "localizedStringWithFormat:")) {
@@ -465,8 +486,8 @@ static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, vo
     Sig *s = method_sig(lookup, sel);
     if (!s) { // generic register mapping is exact
         HostCtx ctx; memset(&ctx, 0, sizeof ctx);
-        for (int i = 0; i < 6; i++) ctx.i[i] = bridge_prepare_ptr(c->x[i]);
-        ctx.stk[0] = bridge_prepare_ptr(c->x[6]); ctx.stk[1] = bridge_prepare_ptr(c->x[7]); ctx.nstk = 2;
+        for (int i = 0; i < 6; i++) ctx.i[i] = bridge_prepare_arg(c, c->x[i]);
+        ctx.stk[0] = bridge_prepare_arg(c, c->x[6]); ctx.stk[1] = bridge_prepare_arg(c, c->x[7]); ctx.nstk = 2;
         for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
         a64_hostcall_safe(host_fn, &ctx);
         c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
@@ -486,7 +507,7 @@ static void h_objc_msgSend(CPU *c) {
 struct gsuper { id receiver; Class cls; };
 static void h_objc_msgSendSuper2(CPU *c) { // cls = current class; lookup starts at its superclass
     struct gsuper *s = (struct gsuper *)c->x[0];
-    for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_ptr(c->x[i]);
+    for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_arg(c, c->x[i]);
     Class lookup = class_getSuperclass(s->cls);
     IMP imp = class_getMethodImplementation(lookup, (SEL)c->x[1]);
     uint64_t g = guest_imp((uint64_t)imp);
@@ -495,7 +516,7 @@ static void h_objc_msgSendSuper2(CPU *c) { // cls = current class; lookup starts
 }
 static void h_objc_msgSendSuper(CPU *c) { // cls = superclass itself
     struct gsuper *s = (struct gsuper *)c->x[0];
-    for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_ptr(c->x[i]);
+    for (int i = 2; i < 8; i++) c->x[i] = bridge_prepare_arg(c, c->x[i]);
     IMP imp = class_getMethodImplementation(s->cls, (SEL)c->x[1]);
     uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)s->receiver; c->pc = g; return; }

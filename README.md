@@ -23,7 +23,7 @@ and `~/Library/Java/JavaVirtualMachines`). Programs started by native code
 
 Debugging: `A64RUN_LOG=1` logs every call into native libraries (`A64RUN_LOG=2`
 also logs arguments and results), and `A64RUN_TRACE=1` traces every guest
-instruction (very slow).
+instruction (very slow). `A64RUN_NOJIT=1` selects the plain interpreter.
 
 ## The arm64 runtime libraries
 
@@ -62,6 +62,50 @@ redirected there.
   integer, branch, load/store, atomic (LSE and exclusives), floating-point and
   most Advanced SIMD instructions. Guest memory is host memory, so pointers
   pass unchanged between guest code and native code.
+- **JIT** (`src/jit.c`): by default guest code runs as x86-64 code translated
+  one basic block at a time (up to 128 instructions, ending at a branch).
+  - Guest registers stay in the CPU struct (`rbx` holds it); NZCV is stored
+    as bytes, and the host flags of a compare are reused directly by a
+    following `B.cond`/`CSEL`/`CCMP`.
+  - Translated natively: integer ALU, shifts, bitfields, conditional
+    select/compare, multiply/divide (with arm divide-by-zero and overflow
+    results), CLZ/REV, PC-relative addressing, all branches, GPR and SIMD
+    loads/stores in every addressing mode (pairs, pre/post-index, register
+    offset, literal), LDAR/STLR/LDAPR, CAS, and the LSE atomics LDADD, SWP,
+    LDCLR, LDEOR and LDSET (`lock xadd`, `xchg` and `lock cmpxchg`). Barriers
+    become a fence only where x86-64's ordering needs one.
+  - Common FP/SIMD forms are translated natively too: FMOV, FABS/FNEG,
+    FCSEL, vector logical ops, BSL/BIT/BIF, EXT, DUP, integer vector
+    ADD/SUB/CMEQ and shifts by immediate (all exact bit operations), and FP
+    arithmetic (scalar and .4s/.2d FADD/FSUB/FMUL/FDIV, FMADD family and
+    vector FMLA/FMLS with FMA3, FSQRT, FCMP, conversions, by-element
+    FMUL/FMLA/FMLS, FADDP, FCMxx). The host result is used only where it is
+    bit-identical to the interpreter's: round to nearest with FZ and DN clear
+    (checked once per run of FP instructions), no NaN inputs, and no NaN or
+    subnormal-range results. Anything else takes a slow path through the
+    interpreter for that one instruction.
+  - Everything else (other FP/SIMD instructions, exclusives, LDSMAX-style
+    atomics, system instructions) calls the interpreter for that one
+    instruction, so the JIT and the interpreter always agree.
+  - Tiered: a block is translated the second time it is reached
+    (`A64RUN_JIT_HOT=n` changes that; 0 translates on first sight). Code that
+    runs once, such as start-up code, is interpreted, which is cheaper than
+    translating it.
+  - Blocks are chained: a direct branch jumps through an 8-byte slot that the
+    dispatcher points at the target block once it exists, and an indirect
+    branch probes the block hash table inline. Translation is lazy and
+    guarded by a lock (lookups are lock-free), so threads share one cache.
+    Signals stay unblocked while translating (a handler that runs guest code
+    on that thread interprets), and the lock is taken around `fork()` so a
+    child never inherits it held. When the 768 MiB code cache is full, new
+    code is interpreted.
+  - A fault or signal inside translated code is mapped back to the guest pc
+    of the instruction that was running (a per-block offset table), so guest
+    signal handlers see the same context as with the interpreter. For a
+    faulting load or store, the guest's signal context reports the pc of that
+    instruction, as on real hardware.
+  - `A64RUN_NOJIT=1` (or `A64RUN_TRACE`) runs the plain interpreter;
+    `A64RUN_JITSTATS=1` prints block and helper counts at exit.
 - **Bridge** (`src/bridge.c`, `src/abi.c`, `src/hostcall.S`): imports are
   bound directly to the native x86_64 functions in macOS's own libraries.
   Jumping outside guest code becomes a native call.
@@ -120,14 +164,40 @@ redirected there.
 |---|---|
 | C programs: stdio, files, dirs, math, strings, qsort, setjmp, pthreads, atomics, `_Thread_local`, signals | Metal / OpenGL rendering |
 | Swift: structs, enums, generics, protocols, classes, closures, errors, String, collections, Foundation, GCD, ObjC interop, async/await and actors, AppKit | 128-bit SIMD values passed in registers directly to native Swift functions (only the low 64 bits are carried); Swift macros/plugins and the `Observation` / `SwiftUI` stack are untested |
-| C++17 with the arm64 libc++: strings, streams, containers, threads, exceptions, `<filesystem>`, `<regex>` | arm64e binaries; direct `svc` syscalls; JIT |
+| C++17 with the arm64 libc++: strings, streams, containers, threads, exceptions, `<filesystem>`, `<regex>` | arm64e binaries; direct `svc` syscalls; self-modifying or run-time generated guest code (the JIT cache is not invalidated) |
 | Foundation: strings, collections, NSValue, JSON, files, dates, NSLog, GCD, NSOperationQueue, timers, run loop, notifications, KVO/KVC, `@try/@catch/@finally` | Guest exceptions escaping into native frames (they abort with a message) |
 | Objective-C classes, categories, protocols, ARC, weak references, swizzling, forwarding, NSCoding, blocks | Variadic C functions not in the handled list that take floating-point varargs |
 | AppKit apps built in code: windows, custom `drawRect:`, Core Graphics, buttons with target/action, text fields, sliders, popups, table views, scroll views, menus, images, NSAlert | Nib/storyboard-heavy apps are untested |
-| Universal and arm64-only binaries, `.app` bundles, `@rpath` dylibs | Performance: about 100M guest instructions/s |
+| Universal and arm64-only binaries, `.app` bundles, `@rpath` dylibs | Less common FP/SIMD instructions are still interpreted one at a time inside translated code |
 
 When it hits an instruction it doesn't know, it stops and prints the encoding
 and image offset, which makes the gap easy to fill.
+
+## Performance
+
+Best of 5 runs (`tests/perf/run.sh`), Intel Core i7-9750H, with another
+a64run process using about one core. Interpreter numbers are from the same
+session with `A64RUN_NOJIT=1`. Times are seconds.
+
+| benchmark | interpreter | JIT   | speed-up | native |
+|-----------|------------:|------:|---------:|-------:|
+| fib       | 1.113 | 0.085 |  13.1x | 0.021 |
+| hash      | 1.747 | 0.139 |  12.6x | 0.027 |
+| nbody     | 1.573 | 0.137 |  11.5x | 0.023 |
+| sieve     | 1.531 | 0.151 |  10.1x | 0.064 |
+| simdf     | 1.508 | 0.264 |   5.7x | 0.013 |
+| sort      | 1.224 | 0.477 |   2.6x | 0.074 |
+| strings   | 0.769 | 0.506 |   1.5x | 0.100 |
+| threads   | 1.226 | 0.424 |   2.9x | 0.364 |
+| cppmap    | 0.894 | 0.344 |   2.6x | 0.048 |
+| objcmsg   | 0.568 | 0.340 |   1.7x | 0.034 |
+| swiftwork | 0.816 | 0.297 |   2.7x | 0.044 |
+
+Guest-code-bound benchmarks (fib, hash, nbody, sieve, simdf) run 6-13x
+faster than in the interpreter. `sort` is bounded by the qsort comparator
+(each native-to-guest call costs about 50 ns); `strings`, `objcmsg`,
+`cppmap` and `swiftwork` spend much of their time crossing into native
+libraries. See `tests/perf/BASELINE.md` for details.
 
 ## Tests
 
@@ -146,6 +216,40 @@ and image offset, which makes the gap easy to fill.
   trap (`brk`) happened. A trap compiled into guest code ends the process with
   SIGTRAP (exit 133) as on Apple silicon, where the x86_64 build gets SIGILL
   (132); the tests avoid such traps.
+- `tests/perf/` (`make perf`, not part of `make check`): eleven benchmarks
+  (recursion, sieve, sorting, hashing, double FP, vectorized loops, libc
+  strings, C++ containers, objc_msgSend, Swift collections, pthreads), each
+  built for arm64 and x86_64. `tests/perf/run.sh [name...]` prints the best
+  of `RUNS` (3) times under a64run and natively, the slowdown, and checks the
+  outputs match. `tests/perf/BASELINE.md` has the interpreter's numbers.
+- `tests/jitfuzz/` (`make jitfuzz`, `JITFUZZ_ARGS="--seed 5 --count 20000"`):
+  a differential fuzzer. It runs random AArch64 sequences (integer ALU and
+  flags, bitfields, conditional ops, mul/div, loads/stores with every
+  addressing mode, pairs, LSE atomics, CAS, LDAR/STLR, barriers, forward
+  branches, FP/SIMD) through `cpu_run` twice from the same state, once with
+  `g_nojit = 1` (interpreter) and once with `g_nojit = 0` (the JIT), and
+  compares registers, flags, vector registers, FPSR and memory. `--repeat N`
+  runs the JIT N times on each sequence, so later runs execute linked,
+  already-translated blocks. See the comment at the top of `tests/jitfuzz/jitfuzz.c`.
+  `tests/jitfuzz/check.sh` (part of `make check`, and what `make jitfuzz`
+  runs without `JITFUZZ_ARGS`) runs a fixed set of seeds and options, plus the
+  `--inject` self-test.
+- `tests/jit_signals.c`: a fault inside a hot translated loop and a timer
+  signal arriving in a tight translated loop must both report the
+  interpreter's pc and registers to the guest handler.
+- `tests/jit/` (part of `make check`): system-level JIT regression tests, each
+  run under the JIT and the interpreter; both must succeed and, where the
+  output is deterministic, print the same thing. Signals landing in block
+  exits and during host calls and callbacks (`sigexit`, `alarmcall`,
+  `sigstorm`), faults and their reported pc (`faults`, `pairfault`,
+  `systest`), deep native-to-guest nesting (`deepnest`, `deepblock`), thread
+  exit with key destructors (`tsdexit`), C++ exceptions across threads
+  (`cppexc`), concurrent translation (`transrace`), `fork()` during
+  translation (`forkrace`), run-once code and a full code cache (`cold`,
+  `A64RUN_JIT_CACHE_KB`), hash-table collisions (`collide`), control flow and
+  atomics (`cflow`, `atomics`), and an unallocated encoding (`unalloc`).
+  `tests/jit/run.sh [name...]` runs some of them; `tests/jit/micro.sh` times
+  micro-benchmarks of the JIT's weak spots.
 
 ## License
 

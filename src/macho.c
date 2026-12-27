@@ -445,9 +445,18 @@ static const char *find_guest_dylib(const char *name, Image *loader, char *out, 
     };
     for (size_t i = 0; i < sizeof redirect / sizeof *redirect; i++)
         if (!strcmp(name, redirect[i].sys)) {
-            if (!g_runtime_dir[0]) return NULL;
-            snprintf(out, n, "%s/%s", g_runtime_dir, redirect[i].ours);
-            return file_exists(out) ? out : NULL;
+            if (g_runtime_dir[0]) {
+                snprintf(out, n, "%s/%s", g_runtime_dir, redirect[i].ours);
+                if (file_exists(out)) return out;
+            }
+            // The host's x86_64 libc++ would be used instead: its std::string and container layouts
+            // differ from Apple arm64's, so C++ code runs but can compute wrong results.
+            static int warned;
+            if (!warned++)
+                fprintf(stderr, "a64run: warning: the arm64 C++ runtime (%s) was not found%s%s; C++ library calls will "
+                        "use the host's libc++ and may give wrong results (set A64RUN_RUNTIME to its directory)\n",
+                        redirect[i].ours, g_runtime_dir[0] ? " in " : "", g_runtime_dir);
+            return NULL;
         }
     char cand[2048];
     if (!strncmp(name, "@rpath/", 7)) {

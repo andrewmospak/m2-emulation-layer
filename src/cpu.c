@@ -134,7 +134,8 @@ static inline uint64_t ror(uint64_t v, int r, int M) {
 }
 
 // ---------------------------------------------------------------- data processing (immediate)
-static void exec_dpimm(CPU *c, uint32_t in, uint64_t pc) {
+// always_inline: the interpreter loop's speed depends on these being inlined into it
+static inline __attribute__((always_inline)) void exec_dpimm(CPU *c, uint32_t in, uint64_t pc) {
     int sf = BIT(in, 31), Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5);
     switch (BITS(in, 25, 23)) {
     case 0: case 1: { // ADR / ADRP
@@ -237,7 +238,7 @@ static uint64_t host_tsd_base(void) {
     return (uint64_t)pthread_self() + tsd_off;
 }
 
-static void exec_system(CPU *c, uint32_t in, uint64_t pc) {
+static inline __attribute__((always_inline)) void exec_system(CPU *c, uint32_t in, uint64_t pc) {
     if ((in & 0xfffff01f) == 0xd503201f) return;              // HINT (NOP, YIELD, BTI, PAC hints...)
     if ((in & 0xfffff0ff) == 0xd503305f) { c->excl_addr = 0; return; } // CLREX
     if ((in & 0xfffff09f) == 0xd503309f) { __sync_synchronize(); return; } // DSB/DMB/ISB/SB
@@ -302,7 +303,7 @@ static __attribute__((noinline, cold)) void guest_trap(CPU *c, uint32_t in, uint
     c->pc = pc;
 }
 
-static void exec_branch(CPU *c, uint32_t in, uint64_t pc) {
+static inline __attribute__((always_inline)) void exec_branch(CPU *c, uint32_t in, uint64_t pc) {
     uint32_t top6 = in >> 26;
     if (top6 == 0x05) { c->pc = pc + sext(BITS(in, 25, 0) << 2, 28); return; }                         // B
     if (top6 == 0x25) { c->x[30] = pc + 4; c->pc = pc + sext(BITS(in, 25, 0) << 2, 28); return; }        // BL
@@ -339,7 +340,7 @@ static void exec_branch(CPU *c, uint32_t in, uint64_t pc) {
 }
 
 // ---------------------------------------------------------------- data processing (register)
-static void exec_dpreg(CPU *c, uint32_t in, uint64_t pc) {
+static inline __attribute__((always_inline)) void exec_dpreg(CPU *c, uint32_t in, uint64_t pc) {
     int sf = BIT(in, 31), Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16);
     if (!BIT(in, 28)) {
         if (!BIT(in, 24)) { // logical (shifted register)
@@ -583,7 +584,7 @@ static void exec_exclusive(CPU *c, uint32_t in, uint64_t pc) {
     wX(c, Rs, e);
 }
 
-static void exec_ldst(CPU *c, uint32_t in, uint64_t pc) {
+static inline __attribute__((always_inline)) void exec_ldst(CPU *c, uint32_t in, uint64_t pc) {
     int V = BIT(in, 26);
     if ((in & 0x3f000000) == 0x08000000) { exec_exclusive(c, in, pc); return; }
     if (V && (in & 0xbe000000) == 0x0c000000) { if (exec_simd_ldst(c, in)) return; a64_fatal_insn(c, in, pc, "unimplemented SIMD load/store"); }
@@ -616,6 +617,7 @@ static void exec_ldst(CPU *c, uint32_t in, uint64_t pc) {
     }
     if (op == 5) { // load/store pair
         int opc = BITS(in, 31, 30), mode = BITS(in, 24, 23), L = BIT(in, 22), Rt2 = BITS(in, 14, 10);
+        if (V && opc == 3) a64_fatal_insn(c, in, pc, "unallocated load/store pair");
         int scale = V ? 2 + opc : 2 + (opc >> 1);
         int bytes = 1 << scale;
         uint64_t off = sext(BITS(in, 21, 15), 7) << scale;
@@ -694,7 +696,59 @@ CPU *cpu_new(size_t stack_size) {
     return c;
 }
 
-void cpu_run(CPU *c) {
+int g_nojit;
+void cpu_code_changed(uint64_t lo, uint64_t hi) { jit_invalidate(lo, hi); }
+
+// Decode bitmask immediates exactly as the interpreter does (for the JIT).
+int a64_decode_bitmasks(int N, int imms, int immr, int immediate, int M, uint64_t *wm, uint64_t *tm) {
+    return decode_bitmasks(N, imms, immr, immediate, M, wm, tm);
+}
+
+static inline __attribute__((always_inline)) void exec_insn(CPU *c, uint32_t in, uint64_t pc) {
+    switch ((in >> 25) & 0xf) {
+    case 0x8: case 0x9: exec_dpimm(c, in, pc); break;
+    case 0xa: case 0xb: exec_branch(c, in, pc); break;
+    case 0x4: case 0x6: case 0xc: case 0xe: exec_ldst(c, in, pc); break;
+    case 0x5: case 0xd: exec_dpreg(c, in, pc); break;
+    case 0x7: case 0xf: if (!exec_fp_simd(c, in)) a64_fatal_insn(c, in, pc, "unimplemented FP/SIMD instruction"); break;
+    default: a64_fatal_insn(c, in, pc, "undefined instruction");
+    }
+}
+
+// The out-of-line copy of exec_insn, for the JIT's helpers (interp_run has its own inlined copy).
+static __attribute__((noinline)) void exec_insn_out(CPU *c, uint32_t in, uint64_t pc) { exec_insn(c, in, pc); }
+
+// One instruction exactly as the interpreter loop runs it (c->pc = pc + 4 first, so branches
+// overwrite it and signal handlers see the next pc). The JIT calls this for instructions it
+// does not translate itself.
+void a64_exec_one(CPU *c, uint32_t in, uint64_t pc) {
+    c->pc = pc + 4;
+    exec_insn_out(c, in, pc);
+}
+// FP/SIMD only (the JIT's helper for classes 0x7/0xf).
+void a64_exec_fp(CPU *c, uint32_t in, uint64_t pc) {
+    c->pc = pc + 4;
+    if (!exec_fp_simd(c, in)) a64_fatal_insn(c, in, pc, "unimplemented FP/SIMD instruction");
+}
+
+// Interpret from c->pc until a branch-class instruction ran or pc left the current image's text
+// (the JIT's fallback when it cannot translate a block).
+void a64_interp_block(CPU *c) {
+    for (int n = 0; n < 1024; n++) {
+        uint64_t pc = c->pc;
+        if (pc - c->code_lo >= c->code_hi - c->code_lo) {
+            Image *im = image_for_code(pc);
+            if (!im) return;
+            c->code_lo = im->text_lo; c->code_hi = im->text_hi;
+        }
+        uint32_t in = *(uint32_t *)pc;
+        c->pc = pc + 4;
+        exec_insn_out(c, in, pc);
+        if (((in >> 26) & 7) == 5) return;   // classes 0xa/0xb: branches, exceptions, system
+    }
+}
+
+static void interp_run(CPU *c) {
     for (;;) {
         uint64_t pc = c->pc;
         if (__builtin_expect(pc - c->code_lo >= c->code_hi - c->code_lo, 0)) {
@@ -710,13 +764,10 @@ void cpu_run(CPU *c) {
         uint32_t in = *(uint32_t *)pc;
         c->pc = pc + 4;
         if (__builtin_expect(g_trace, 0)) fprintf(stderr, "%llx: %08x\n", (unsigned long long)pc, in);
-        switch ((in >> 25) & 0xf) {
-        case 0x8: case 0x9: exec_dpimm(c, in, pc); break;
-        case 0xa: case 0xb: exec_branch(c, in, pc); break;
-        case 0x4: case 0x6: case 0xc: case 0xe: exec_ldst(c, in, pc); break;
-        case 0x5: case 0xd: exec_dpreg(c, in, pc); break;
-        case 0x7: case 0xf: if (!exec_fp_simd(c, in)) a64_fatal_insn(c, in, pc, "unimplemented FP/SIMD instruction"); break;
-        default: a64_fatal_insn(c, in, pc, "undefined instruction");
-        }
+        exec_insn(c, in, pc);
     }
+}
+
+void cpu_run(CPU *c) {
+    if (g_nojit || g_trace || !jit_run(c)) interp_run(c);
 }

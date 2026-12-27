@@ -7,6 +7,7 @@
 // Guest function pointers passed to the host are wrapped in small native
 // stubs that re-enter the interpreter.
 #include "a64.h"
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -28,7 +29,7 @@
 #include <math.h>
 #include <fenv.h>
 
-__thread CPU *cur_cpu;
+__thread A64Tls a64_tls;
 uint64_t A64_MAGIC_RET;
 int g_trace, g_log_calls;
 
@@ -77,7 +78,7 @@ typedef struct Level {
     struct Level *prev;
     uint64_t lj[JB_WORDS]; int ljval;
 } Level;
-static __thread Level *cur_level;
+#define cur_level (a64_tls.level)
 
 static void apply_longjmp(CPU *c, const uint64_t *buf, int v) {
     for (int i = 0; i < 12; i++) c->x[19 + i] = buf[i];
@@ -87,35 +88,118 @@ static void apply_longjmp(CPU *c, const uint64_t *buf, int v) {
     c->excl_addr = 0;
 }
 
-void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
-    CPU saved = *c;
-    uint64_t sp = (c->sp - 256) & ~15ull;
-    if (a->nstk) { sp -= (uint64_t)((a->nstk * 8 + 15) & ~15); memcpy((void *)sp, a->stk, a->nstk * 8); }
-    c->sp = sp;
-    for (int i = 0; i < 8; i++) { c->x[i] = a->i[i]; c->vr[i].d[0] = a->f[i]; c->vr[i].d[1] = 0; }
-    c->x[8] = a->x8;
-    c->x[20] = a->x20; c->x[21] = a->x21; c->x[22] = a->x22;
-    c->x[30] = A64_MAGIC_RET;
-    c->pc = fn;
-    CPU *prev = cur_cpu; cur_cpu = c;
-    Level lv; lv.c = c; lv.entry_sp = sp; lv.prev = cur_level;
-    cur_level = &lv;
-    if (_setjmp(lv.jb)) {      // a guest longjmp from a deeper level landed here
-        cur_cpu = c; cur_level = &lv;
-        apply_longjmp(c, lv.lj, lv.ljval);
-        c->pc = c->x[30];
+// Each nesting level runs on its own CPU struct (one spare per thread and depth, in a table that
+// grows as deep as the calls nest), so the caller's register state is never touched and needs no
+// save/restore. The callee starts with the arguments, x18, x29 (the frame chain), and the caller's
+// thread state (TPIDR, FPCR, FPSR, stack bounds); its other registers hold whatever the last call at
+// that depth left, which the AAPCS allows. FPSR is thread state, not a register the callee saves:
+// what the guest code did to its flags stays (as the host MXCSR does), so it is copied back.
+// Signals: a guest signal handler is itself a nested call (sig_dispatch), and it may interrupt
+// guest_invoke anywhere. So a level's slot is claimed (depth + 1) before its CPU is written, and
+// released only after the results were read from it.
+typedef struct NestTab { int cap; CPU *c[]; } NestTab;
+static pthread_key_t nest_key; static pthread_once_t nest_once = PTHREAD_ONCE_INIT;
+// Thread exit. The table is malloc'd, not part of the thread's TLS block (macOS frees that block
+// before this destructor runs).
+static void nest_free(void *p) { NestTab *t = p; for (int i = 0; i < t->cap; i++) free(t->c[i]); free(t); }
+static void nest_init(void) { pthread_key_create(&nest_key, nest_free); }
+static __attribute__((noinline)) CPU *nest_new(A64Tls *T, int depth) {
+    pthread_once(&nest_once, nest_init);
+    NestTab *t = T->ntab;
+    if (!t || depth >= t->cap) {
+        int cap = t ? t->cap * 2 : 16;
+        while (cap <= depth) cap *= 2;
+        NestTab *n = calloc(1, sizeof *n + (size_t)cap * sizeof(CPU *));
+        if (!n) { fprintf(stderr, "a64run: out of memory for host->guest call level %d\n", depth); abort(); }
+        n->cap = cap;
+        if (t) memcpy(n->c, t->c, (size_t)t->cap * sizeof(CPU *));
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        T->ntab = n;
+        pthread_setspecific(nest_key, n);
+        t = n;   // the old table is not freed: a signal handler on this thread may be reading it
     }
-    cpu_run(c);
-    cur_level = lv.prev;
-    cur_cpu = prev;
-    for (int i = 0; i < 4; i++) a->ret[i] = c->x[i];
-    for (int i = 0; i < 4; i++) a->fret[i] = c->vr[i].d[0];
-    a->x21_out = c->x[21];
-    // keep callee-visible memory effects, restore register state. FPSR is thread state, not a
-    // register the callee saves: what the guest code did to its flags stays (as the host MXCSR does).
-    uint32_t fpsr = c->fpsr;
-    *c = saved;
-    c->fpsr = fpsr;
+    CPU *g = t->c[depth];
+    if (!g) {
+        g = calloc(1, sizeof *g);
+        if (!g) { fprintf(stderr, "a64run: out of memory for host->guest call level %d\n", depth); abort(); }
+        g->tsd[0] = (uint64_t)g->tsd;
+        t->c[depth] = g;
+    }
+    return g;
+}
+// n 16-byte units with SSE moves (memcpy and rep movsq are slow to start at these sizes)
+typedef uint64_t u64x2 __attribute__((vector_size(16), aligned(8)));
+static inline __attribute__((always_inline)) void copy16(void *d, const void *s, int n) {
+    u64x2 *dv = d; const u64x2 *sv = s;
+    _Pragma("clang loop unroll(full)") for (int i = 0; i < n; i++) { u64x2 t; __asm__("movups %1, %0" : "=x"(t) : "m"(sv[i])); dv[i] = t; }
+}
+// The steps of a nesting level, shared by guest_invoke and the callback fast path.
+// level_claim: reserve this thread's next level and its CPU (before anything is written to it).
+static inline __attribute__((always_inline)) CPU *level_claim(A64Tls *T, int *depth_out) {
+    int depth = T->depth;
+    NestTab *t = T->ntab;
+    CPU *g = t && depth < t->cap ? t->c[depth] : NULL;
+    if (__builtin_expect(!g, 0)) g = nest_new(T, depth);
+    T->depth = depth + 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    *depth_out = depth;
+    return g;
+}
+// The callee runs on its own CPU, so the caller's registers need not be copied: the AAPCS gives a
+// callee nothing in x9-x29 or v8-v31 to rely on. Only the frame chain (x29 for backtraces), the
+// platform register and the thread state come along.
+static inline __attribute__((always_inline)) void level_state(CPU *g, const CPU *c) {
+    g->x[18] = c->x[18]; g->x[29] = c->x[29];
+    g->fpcr = c->fpcr; g->fpsr = c->fpsr; g->tpidr = c->tpidr;
+    g->excl_addr = 0; g->excl_size = 0;
+    g->stack_lo = c->stack_lo; g->stack_hi = c->stack_hi;
+    g->code_lo = c->code_lo; g->code_hi = c->code_hi;
+    g->x[30] = A64_MAGIC_RET;
+}
+// Run g from fn (its registers and stack are set up) until it returns to A64_MAGIC_RET.
+static __attribute__((noinline)) void level_run(A64Tls *T, CPU *g, uint64_t fn, int depth) {
+    g->pc = fn;
+    CPU *prev = T->cpu;
+    Level lv; lv.c = g; lv.entry_sp = g->sp; lv.prev = T->level;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    T->cpu = g;
+    T->level = &lv;
+    if (_setjmp(lv.jb)) {      // a guest longjmp from a deeper level landed here
+        T->cpu = g; T->level = &lv; T->depth = depth + 1;
+        apply_longjmp(g, lv.lj, lv.ljval);
+        g->pc = g->x[30];
+    }
+    cpu_run(g);
+    T->level = lv.prev;
+    T->cpu = prev;
+}
+// Release the level after its results were read from g.
+static inline __attribute__((always_inline)) void level_release(A64Tls *T, CPU *c, CPU *g, int depth) {
+    c->fpsr = g->fpsr;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    T->depth = depth;
+}
+
+void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
+    A64Tls *T = &a64_tls;
+    int depth;
+    CPU *g = level_claim(T, &depth);
+    level_state(g, c);
+    uint64_t sp = (c->sp - 256) & ~15ull;
+    if (a->nstk) {
+        sp -= (uint64_t)((a->nstk * 8 + 15) & ~15);
+        // up to 8 words: a fixed 64-byte copy (the words past nstk land in the 256-byte gap above)
+        if (a->nstk <= 8) copy16((void *)sp, a->stk, 4); else memcpy((void *)sp, a->stk, a->nstk * 8);
+    }
+    g->sp = sp;
+    for (int i = 0; i < 8; i++) { g->x[i] = a->i[i]; g->vr[i].d[0] = a->f[i]; g->vr[i].d[1] = 0; }
+    g->x[8] = a->x8;
+    g->x[20] = a->x20; g->x[21] = a->x21; g->x[22] = a->x22;
+    level_run(T, g, fn, depth);
+    for (int i = 0; i < 4; i++) a->ret[i] = g->x[i];
+    for (int i = 0; i < 4; i++) a->fret[i] = g->vr[i].d[0];
+    a->x21_out = g->x[21];
+    level_release(T, c, g, depth);
 }
 
 uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -126,25 +210,33 @@ uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     return a.ret[0];
 }
 
-// called from a64_cb_entry: frame = ints[6], xmm[8], stack[8]
+// called from a64_cb_entry: frame = ints[6], xmm[8], stack[8]. A C function pointer called
+// natively: fills the level's CPU straight from the native frame (what guest_invoke would do with
+// the equivalent GuestArgs).
 void a64_callback(uint64_t gaddr, uint64_t *frame) {
-    CPU *c = cur_cpu;
-    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
-    GuestArgs a; memset(&a, 0, sizeof a);
-    // native ints arrive in frame[0..5], then caller stack words frame[14..21]
-    uint64_t ints[14]; for (int i = 0; i < 6; i++) ints[i] = frame[i]; for (int i = 0; i < 8; i++) ints[6 + i] = frame[14 + i];
-    int k = 0, sret = guest_fn_takes_sret(gaddr);
-    if (sret) k = 1;
-    uint64_t sret_ptr = sret ? ints[0] : 0;
-    for (int i = 0; i < 8; i++) a.i[i] = ints[k + i];
-    for (int i = 0; i < 8; i++) a.f[i] = frame[6 + i];
-    for (int i = 0; i < 5 - k; i++) a.stk[i] = ints[k + 8 + i];
-    a.nstk = 5 - k;
-    a.x8 = sret_ptr;
-    int saved_errno = errno;
-    guest_invoke(c, gaddr, &a);
-    (void)saved_errno;
-    frame[0] = sret ? sret_ptr : a.ret[0]; frame[1] = a.ret[1]; frame[6] = a.fret[0]; frame[7] = a.fret[1];
+    A64Tls *T = &a64_tls;
+    CPU *c = T->cpu;
+    if (!c) { c = cpu_new(8 << 20); T->cpu = c; }
+    int k = guest_fn_takes_sret(gaddr);   // the native sret pointer (first int) goes to x8
+    int depth;
+    CPU *g = level_claim(T, &depth);
+    level_state(g, c);
+    // native ints: frame[0..5], then the caller's stack words frame[14..21]
+    #define NI(j) ((j) < 6 ? frame[(j)] : frame[14 + (j) - 6])
+    uint64_t sret_ptr = k ? frame[0] : 0;
+    for (int i = 0; i < 8; i++) { g->x[i] = NI(k + i); g->vr[i].d[0] = frame[6 + i]; g->vr[i].d[1] = 0; }
+    g->x[8] = sret_ptr;
+    g->x[20] = g->x[21] = g->x[22] = 0;
+    // the remaining 5 - k words become guest stack arguments
+    uint64_t sp = ((c->sp - 256) & ~15ull) - (k ? 32 : 48);
+    uint64_t *st = (uint64_t *)sp;
+    for (int i = 0; i < 4; i++) st[i] = NI(k + 8 + i);
+    if (!k) st[4] = NI(12);
+    #undef NI
+    g->sp = sp;
+    level_run(T, g, gaddr, depth);
+    frame[0] = k ? sret_ptr : g->x[0]; frame[1] = g->x[1]; frame[6] = g->vr[0].d[0]; frame[7] = g->vr[1].d[0];
+    level_release(T, c, g, depth);
 }
 
 // native stubs that jump into a64_cb_entry with the guest address in r11
@@ -275,6 +367,33 @@ static void h_Block_object_assign(CPU *c) {
     host_call_ints_fwd((void *)fn, args, 3);
 }
 
+// Fast rejection for argument scanning: the smallest range holding every guest image (widened as
+// images are added; it only grows, so a stale view is merely less tight). A value outside it and
+// outside the guest stack is neither guest code nor a guest block, so conv_arg would return it
+// unchanged.
+static uint64_t hull_lo = ~0ull, hull_hi; static int hull_n;
+static __attribute__((noinline)) void hull_update(void) {
+    int n = __atomic_load_n(&g_nimages, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        Image *im = g_images[i];
+        uint64_t lo = (uint64_t)im->map, hi = lo + im->maplen;
+        if (im->text_lo < lo) lo = im->text_lo;
+        if (im->text_hi > hi) hi = im->text_hi;
+        uint64_t o = __atomic_load_n(&hull_lo, __ATOMIC_RELAXED);
+        while (lo < o && !__atomic_compare_exchange_n(&hull_lo, &o, lo, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+        o = __atomic_load_n(&hull_hi, __ATOMIC_RELAXED);
+        while (hi > o && !__atomic_compare_exchange_n(&hull_hi, &o, hi, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+    }
+    __atomic_store_n(&hull_n, n, __ATOMIC_RELEASE);
+}
+static inline int maybe_guest_ptr(CPU *c, uint64_t v) {
+    if (__builtin_expect(__atomic_load_n(&hull_n, __ATOMIC_ACQUIRE) != g_nimages, 0)) hull_update();
+    return (v >= __atomic_load_n(&hull_lo, __ATOMIC_RELAXED) && v < __atomic_load_n(&hull_hi, __ATOMIC_RELAXED)) ||
+           (v >= c->stack_lo && v <= c->stack_hi);
+}
+
+// bridge_prepare_ptr for an argument of a call made by c (c's stack is the one to check)
+uint64_t bridge_prepare_arg(CPU *c, uint64_t v) { return maybe_guest_ptr(c, v) ? bridge_prepare_ptr(v) : v; }
 uint64_t bridge_prepare_ptr(uint64_t v) {
     if (is_guest_text(v)) return bridge_host_ptr_for_guest_fn(v);
     maybe_block(v);
@@ -339,13 +458,24 @@ typedef struct { uint64_t key; int val; } SiteEnt;
 #define SITE_CAP 16384
 static SiteEnt sites[SITE_CAP];
 static pthread_mutex_t site_lock = PTHREAD_MUTEX_INITIALIZER;
+// Lookups are lock-free (an entry's value is written before its key, and keys never change);
+// insertions and updates take the lock.
 static int site_cache(uint64_t key, int val) { // val < 0: lookup
     uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 50; int r = -1;
+    if (val < 0) {
+        for (int i = 0; i < SITE_CAP; i++) {
+            SiteEnt *e = &sites[(h + i) & (SITE_CAP - 1)];
+            uint64_t k = __atomic_load_n(&e->key, __ATOMIC_ACQUIRE);
+            if (k == key) return __atomic_load_n(&e->val, __ATOMIC_RELAXED);
+            if (!k) return -1;
+        }
+        return -1;
+    }
     pthread_mutex_lock(&site_lock);
     for (int i = 0; i < SITE_CAP; i++) {
         SiteEnt *e = &sites[(h + i) & (SITE_CAP - 1)];
-        if (e->key == key) { if (val >= 0) e->val = val; r = e->val; break; }
-        if (!e->key) { if (val >= 0) { e->key = key; e->val = val; r = val; } break; }
+        if (e->key == key) { __atomic_store_n(&e->val, val, __ATOMIC_RELAXED); r = val; break; }
+        if (!e->key) { e->val = val; __atomic_store_n(&e->key, key, __ATOMIC_RELEASE); r = val; break; }
     }
     pthread_mutex_unlock(&site_lock);
     return r;
@@ -372,8 +502,12 @@ static int call_site_has_sret(uint64_t lr) {
 }
 
 // Does this guest function expect an sret pointer in x8 (reads x8 before writing it)?
+static uint64_t sret_last;   // the last answer: function address | result << 63
 static int guest_fn_takes_sret(uint64_t fn) {
-    int r = site_cache(fn | 1ull << 63, -1); if (r >= 0) return r;
+    uint64_t l = __atomic_load_n(&sret_last, __ATOMIC_RELAXED);
+    if ((l & ~(1ull << 63)) == fn) return (int)(l >> 63);
+    int r = site_cache(fn | 1ull << 63, -1);
+    if (r >= 0) { __atomic_store_n(&sret_last, fn | (uint64_t)r << 63, __ATOMIC_RELAXED); return r; }
     r = 0;
     uint64_t p = fn;
     for (int i = 0; i < 48 && is_guest_text(p); i++, p += 4) {
@@ -417,6 +551,7 @@ static int host_fn_is_swift(uint64_t fn) {
 }
 
 #define HOST_STACK_WORDS 48   // guest stack words passed on to unsignatured native calls
+
 static int bridge_host_call_inner(CPU *c, uint64_t fn);
 int bridge_host_call(CPU *c, uint64_t fn) {
     a64_fp_sync(c);
@@ -440,7 +575,7 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
         else fprintf(stderr, "[a64run] -> %p\n", (void *)fn);
     }
     HostCtx ctx;
-    uint64_t ints[9 + HOST_STACK_WORDS]; int ni = 0;
+    uint64_t ints[9]; int ni = 0;
     // Swift functions get guest code pointers as they are (a closure's function and
     // its context travel separately; a C callback stub would drop swiftself). If
     // native code calls one, the fault handler runs it with the right convention.
@@ -450,9 +585,11 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     if (s && s->cxx && call_site_has_sret(c->x[30])) ints[ni++] = c->x[8];
     for (int i = 0; i < 8; i++) {
         uint64_t v = c->x[i];
-        if (!swift) v = conv_arg(v);
-        else if (is_guest_text(v)) v = bridge_any_stub(v);
-        else maybe_block(v);
+        if (maybe_guest_ptr(c, v)) {
+            if (!swift) v = conv_arg(v);
+            else if (is_guest_text(v)) v = bridge_any_stub(v);
+            else maybe_block(v);
+        }
         ints[ni++] = v;
     }
     // The size of the caller's outgoing argument area is unknown: pass a generous
@@ -461,10 +598,10 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     const uint64_t *gs = (const uint64_t *)c->sp;
     int nw = HOST_STACK_WORDS;
     if (c->sp >= c->stack_lo && c->sp < c->stack_hi && (c->stack_hi - c->sp) / 8 < (uint64_t)nw) nw = (int)((c->stack_hi - c->sp) / 8);
-    for (int k = 0; k < nw; k++) ints[ni++] = gs[k];
     for (int i = 0; i < 6; i++) ctx.i[i] = ints[i];
-    ctx.nstk = ni - 6;
-    for (int k = 0; k < ni - 6; k++) ctx.stk[k] = ints[6 + k];
+    for (int k = 6; k < ni; k++) ctx.stk[k - 6] = ints[k];
+    memcpy(&ctx.stk[ni - 6], gs, (size_t)nw * 8);   // the guest stack words, copied once
+    ctx.nstk = ni - 6 + nw;
     for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
     // The Swift calling convention's extra registers. Harmless for C functions:
     // r12-r14 are callee-saved there and rax only bounds the vector registers of a
@@ -622,6 +759,8 @@ int bridge_fault(int sig, void *info_, void *uc_) {
         uc->uc_mcontext->__ss.__rip = (uint64_t)a64_fault_entry;
         return 1;
     }
+    // a guest load/store in translated code faulted: c->pc as the interpreter would have it
+    jit_fix_pc(rip, uc->uc_mcontext->__ss.__rbx, 1);
     return guest_fault_handler(sig, info_, uc_);
 }
 
@@ -935,7 +1074,7 @@ static void guest_longjmp(CPU *c, int restore_mask) {
     // is at or above it. If that is not the current level, unwind natively to it.
     uint64_t t = buf[12];
     Level *own = NULL;
-    for (Level *l = cur_level; l; l = l->prev) if (l->c == c && t <= l->entry_sp) { own = l; break; }
+    for (Level *l = cur_level; l; l = l->prev) if (t <= l->entry_sp) { own = l; break; }   // levels of this thread
     if (own && own != cur_level) {
         memcpy(own->lj, buf, sizeof own->lj); own->ljval = v;
         _longjmp(own->jb, 1);
@@ -1099,12 +1238,27 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
     if (!gh) { errno = saved_errno; return; }
     ucontext_t *huc = (ucontext_t *)uc_;
+    // Interrupted translated code: c->pc becomes the guest pc of that instruction, for the context
+    // the handler sees. It is put back afterwards: the translated code may already have stored the
+    // next pc (a block exit on its way to the dispatcher), and that must not be lost.
+    uint64_t pc_saved = c->pc;
+    if (huc && huc->uc_mcontext)
+        jit_fix_pc(huc->uc_mcontext->__ss.__rip, huc->uc_mcontext->__ss.__rbx,
+                   sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP);
     struct { ucontext_t uc; A64Mcontext mc; } f;
     memset(&f, 0, sizeof f);
     if (huc) f.uc = *huc;
     f.uc.uc_mcsize = sizeof(A64Mcontext); f.uc.uc_mcontext = (void *)&f.mc;
     for (int i = 0; i < 29; i++) f.mc.x[i] = c->x[i];
     f.mc.fp = c->x[29]; f.mc.lr = c->x[30]; f.mc.sp = c->sp; f.mc.pc = c->pc;
+    // A guest load or store faulted: both engines have already advanced c->pc past it, while Arm
+    // reports the faulting instruction itself. (In a host call c->pc is the host function, so a
+    // fault in native code is left as it is.)
+    if ((sig == SIGSEGV || sig == SIGBUS) && info && info->si_code != SI_USER && is_guest_text(c->pc) &&
+        is_guest_text(c->pc - 4)) {
+        uint32_t op = (*(const uint32_t *)(c->pc - 4) >> 25) & 0xf;
+        if (op == 0x4 || op == 0x6 || op == 0xc || op == 0xe) f.mc.pc = c->pc - 4;
+    }
     f.mc.cpsr = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28);
     for (int i = 0; i < 32; i++) f.mc.v[i] = c->vr[i];
     uint32_t fpsr_saved = c->fpsr;   // FPSR: the collected flags plus those pending in the host FP state
@@ -1127,6 +1281,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     guest_invoke(c, gh, &a);
     if (use_alt) g_on_altstack = 0;
     c->sp = sp_saved;
+    c->pc = pc_saved;
     c->fpsr = fpsr_saved;            // sigreturn restores FPSR (the host restores its MXCSR itself)
     errno = saved_errno;
 }
@@ -1578,7 +1733,13 @@ static void h_vab_dealloc_storage(CPU *c) {
     vab_free_storage((void *)c->x[1], c->x[0], *(uint64_t *)(c->x[20] + VAB_ALIGN));
 }
 
+// fork() in one thread while another holds one of these locks would leave it locked forever in
+// the child (a guest that forks and then runs guest code, e.g. Go's os/exec, would hang there).
+static void fork_prepare(void) { pthread_mutex_lock(&stub_lock); pthread_mutex_lock(&site_lock); pthread_mutex_lock(&tlv_lock); }
+static void fork_parent(void) { pthread_mutex_unlock(&tlv_lock); pthread_mutex_unlock(&site_lock); pthread_mutex_unlock(&stub_lock); }
+static void fork_child(void) { pthread_mutex_init(&stub_lock, NULL); pthread_mutex_init(&site_lock, NULL); pthread_mutex_init(&tlv_lock, NULL); }
 void bridge_init(void) {
+    pthread_atfork(fork_prepare, fork_parent, fork_child);
     fake_region = mmap(NULL, 1 << 22, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     fake_next = 16;
     A64_MAGIC_RET = (uint64_t)fake_region;

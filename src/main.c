@@ -119,11 +119,14 @@ int main(int argc, char **argv, char **envp) {
                 "usage: a64run <arm64 program or App.app> [args...]\n"
                 "  A64RUN_LOG=1    log calls into native libraries\n"
                 "  A64RUN_TRACE=1  trace every guest instruction (very slow)\n"
+                "  A64RUN_NOJIT=1  use only the plain interpreter\n"
                 "  A64RUN_JDK_DIR  where to look for native x86_64 Java homes (default ~/.a64run/jdk)\n");
         return 2;
     }
     g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
     g_trace = getenv("A64RUN_TRACE") != NULL;
+    const char *nj = getenv("A64RUN_NOJIT");
+    g_nojit = nj && *nj && strcmp(nj, "0") != 0;   // set, and neither empty nor "0"
 
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = crash_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;

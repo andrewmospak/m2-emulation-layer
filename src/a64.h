@@ -29,10 +29,31 @@ extern uint64_t A64_MAGIC_RET;
 
 // ---- cpu.c
 void cpu_run(CPU *c);
+// Engine select: 1 forces the plain interpreter (A64RUN_NOJIT=1, read once in main); 0 lets
+// cpu_run use its fast engine (a JIT, when there is one). tests/jitfuzz flips it per run.
+extern int g_nojit;
+// Guest code bytes in [lo, hi) changed (tests/jitfuzz rewrites its code region): drop anything
+// derived from them. A no-op while there is no translation cache.
+void cpu_code_changed(uint64_t lo, uint64_t hi);
 CPU *cpu_new(size_t stack_size);
+void a64_exec_one(CPU *c, uint32_t in, uint64_t pc);   // one instruction as the interpreter runs it
+void a64_exec_fp(CPU *c, uint32_t in, uint64_t pc);    // same, FP/SIMD classes only
+void a64_interp_block(CPU *c);                         // interpret up to the next branch
+int a64_decode_bitmasks(int N, int imms, int immr, int immediate, int M, uint64_t *wm, uint64_t *tm);
+
+// ---- jit.c: translates guest basic blocks to x86-64 (see the comment at the top of jit.c)
+int jit_run(CPU *c);                          // 0 if the JIT cannot run here (the caller interprets)
+extern int g_jit_hot;                         // times a block start is interpreted before it is translated (A64RUN_JIT_HOT)
+void jit_invalidate(uint64_t lo, uint64_t hi);// drop translations of guest code in [lo, hi)
+// A host signal interrupted translated code at host address rip (CPU* in the context's rbx):
+// set that CPU's pc to the guest pc the interpreter would show. fault: the signal is a fault of
+// the instruction itself. Returns the CPU it fixed, or NULL if rip is not in a translated block.
+CPU *jit_fix_pc(uint64_t rip, uint64_t rbx, int fault);
+
 void a64_fatal_insn(CPU *c, uint32_t insn, uint64_t pc, const char *what);
 
 // ---- simd.c
+#define A64_FPCR_HOST ((1u << 24) | (3u << 22))   // FPCR.FZ and RMode, which the host MXCSR carries out
 int exec_fp_simd(CPU *c, uint32_t in);
 int exec_simd_ldst(CPU *c, uint32_t in);
 
@@ -74,10 +95,15 @@ void abi_init(void);
 extern const struct CSig { const char *name, *types; int nfixed; } g_csigs[];
 extern const int g_ncsigs;
 
-extern __thread CPU *cur_cpu;
+// Per-thread bridge state, in one TLS block (on macOS every __thread variable costs a call to
+// reach): the running CPU, the host->guest nesting levels and their spare CPU structs.
+typedef struct A64Tls { CPU *cpu; struct Level *level; int depth; struct NestTab *ntab; } A64Tls;
+extern __thread A64Tls a64_tls;
+#define cur_cpu (a64_tls.cpu)
 void bridge_init(void);
 int bridge_host_call(CPU *c, uint64_t fn);   // 1: pc was redirected into guest code
 uint64_t bridge_prepare_ptr(uint64_t v);
+uint64_t bridge_prepare_arg(CPU *c, uint64_t v);   // the same for an argument of a call c makes (fast for non-pointers)
 const struct CSig *csig_find(const char *name);
 void objc_bridge_register(void (*reg)(const char *name, void (*fn)(CPU *)));
 int abi_sig_ret_in_memory(const Sig *s);
