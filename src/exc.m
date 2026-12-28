@@ -16,17 +16,21 @@
 // --------------------------------------------------------------- native catch
 static __thread id pending_exc;
 static __thread int pending_cxx;
+// pending exceptions on any thread: exc_take_pending, which runs after every host call, looks at
+// the thread-local state (a _tlv_get_addr call) only when this is nonzero
+static int g_any_pending;
+static void note_pending(void) { __atomic_add_fetch(&g_any_pending, 1, __ATOMIC_RELAXED); }
 
 void a64_hostcall_safe(void *fn, HostCtx *ctx) {
     HostCtx *volatile vctx = ctx;   // a stack slot survives unwinding regardless of register state
     @try {
         a64_hostcall(fn, ctx);
     } @catch (id e) {
-        pending_exc = [e retain];
+        pending_exc = [e retain]; note_pending();
         HostCtx *x = vctx;
         x->rax = x->rdx = x->xmm0 = x->xmm1 = 0;
     } @catch (...) {
-        pending_cxx = 1;
+        pending_cxx = 1; note_pending();
     }
 }
 
@@ -35,12 +39,12 @@ void a64_hostcall_swift_safe(void *fn, HostCtx *ctx) {
     @try {
         a64_hostcall_swift(fn, ctx);
     } @catch (id e) {
-        pending_exc = [e retain];
+        pending_exc = [e retain]; note_pending();
         HostCtx *x = vctx;
         x->rax = x->rdx = x->xmm0 = x->xmm1 = x->rcx = x->r8 = x->xmm2 = x->xmm3 = 0;
         x->r12_out = x->r12;
     } @catch (...) {
-        pending_cxx = 1;
+        pending_cxx = 1; note_pending();
     }
 }
 
@@ -97,6 +101,8 @@ static void guest_throw(CPU *c, id obj) {
 }
 
 int exc_take_pending(CPU *c) {
+    if (!__atomic_load_n(&g_any_pending, __ATOMIC_RELAXED)) return 0;
+    if (pending_cxx || pending_exc) __atomic_sub_fetch(&g_any_pending, 1, __ATOMIC_RELAXED);
     if (pending_cxx) { pending_cxx = 0; fprintf(stderr, "a64run: native C++ exception crossed into arm64 code; aborting\n"); abort(); }
     if (!pending_exc) return 0;
     id e = pending_exc; pending_exc = nil;

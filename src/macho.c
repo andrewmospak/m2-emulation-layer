@@ -1,6 +1,7 @@
 // Mach-O loader for arm64 images: fat slices, segment mapping, chained fixups
 // and classic dyld-info rebase/bind opcodes.
 #include "a64.h"
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -14,7 +15,7 @@
 #include <limits.h>
 #include <mach-o/nlist.h>
 
-Image *g_images[64];
+Image *g_images[A64_MAX_IMAGES];
 int g_nimages;
 uint64_t g_code_lo = 1, g_code_hi = 0;
 
@@ -41,6 +42,35 @@ int is_guest_text(uint64_t a) {
             if (a >= im->code[k].lo && a < im->code[k].hi) return 1;
     }
     return 0;
+}
+
+// Guest code mapped a second time: vm_remap of a guest text range (.NET NativeAOT builds its
+// thunk pools from a template in its __text this way). The copy runs as guest code too, so it
+// gets an Image of its own: the remapped range, with the source's code sections moved along.
+// It has no symbols, exports or unwind tables.
+static pthread_mutex_t alias_lock = PTHREAD_MUTEX_INITIALIZER;
+void macho_add_code_alias(uint64_t dst, uint64_t src, uint64_t size) {
+    Image *im = image_for_code(src);
+    if (!im || !size) return;
+    pthread_mutex_lock(&alias_lock);
+    for (int i = 0; i < g_nimages; i++)   // a range seen before (remapped again at the same place)
+        if (g_images[i]->alias_of && g_images[i]->text_lo == dst && g_images[i]->text_hi == dst + size) { pthread_mutex_unlock(&alias_lock); return; }
+    if (g_nimages >= A64_MAX_IMAGES) { pthread_mutex_unlock(&alias_lock); fprintf(stderr, "a64run: too many remapped guest code ranges\n"); return; }
+    Image *a = calloc(1, sizeof *a);
+    snprintf(a->path, sizeof a->path, "%s", im->path);
+    a->alias_of = im;
+    a->map = (uint8_t *)dst; a->maplen = size;
+    a->header = dst; a->slide = im->slide + (dst - src);
+    a->text_lo = dst; a->text_hi = dst + size;
+    for (int k = 0; k < im->ncode; k++) {
+        uint64_t lo = im->code[k].lo > src ? im->code[k].lo : src;
+        uint64_t hi = im->code[k].hi < src + size ? im->code[k].hi : src + size;
+        if (lo < hi && a->ncode < 32) a->code[a->ncode++] = (Range){ lo - src + dst, hi - src + dst };
+    }
+    g_images[g_nimages] = a;
+    __atomic_store_n(&g_nimages, g_nimages + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&alias_lock);
+    if (g_log_calls) fprintf(stderr, "a64run: guest code of %s remapped at 0x%llx-0x%llx\n", im->path, (unsigned long long)dst, (unsigned long long)(dst + size));
 }
 
 Image *image_for_addr(uint64_t a) {
@@ -112,6 +142,11 @@ static int guest_lookup_all(const char *sym, uint64_t *out) {
     return 0;
 }
 uint64_t guest_symbol(const char *sym) { uint64_t a; return guest_lookup_all(sym, &a) ? a : 0; }
+uint64_t guest_symbol_global(const char *sym) {
+    uint64_t a;
+    for (int i = 0; i < g_nimages; i++) if (!g_images[i]->local && trie_lookup(g_images[i], sym, &a, 0)) return a;
+    return 0;
+}
 
 static uint64_t resolve(Image *im, const char *sym, int64_t ord, int weak) {
     uint64_t a;
@@ -485,6 +520,15 @@ static const char *find_guest_dylib(const char *name, Image *loader, char *out, 
     return NULL;
 }
 
+static void add_init(Image *im, uint64_t fn) {
+    if (im->ninits == im->cinits) {
+        im->cinits = im->cinits ? im->cinits * 2 : 64;
+        im->inits = realloc(im->inits, (size_t)im->cinits * sizeof *im->inits);
+        if (!im->inits) { fprintf(stderr, "a64run: out of memory\n"); exit(1); }
+    }
+    im->inits[im->ninits++] = fn;
+}
+
 Image *macho_load(const char *path, Image *loader) {
     char real[PATH_MAX];
     if (!realpath(path, real)) die("cannot find %s", path);
@@ -588,7 +632,7 @@ Image *macho_load(const char *path, Image *loader) {
     if (exports) { im->trie = m + exports->dataoff; im->trie_size = exports->datasize; }
     else if (dinfo && dinfo->export_size) { im->trie = m + dinfo->export_off; im->trie_size = dinfo->export_size; }
 
-    if (g_nimages >= 64) die("too many guest images loading %s", real);
+    if (g_nimages >= A64_MAX_IMAGES) die("too many guest images loading %s", real);
     g_images[g_nimages++] = im;
     if (g_nimages == 1) { g_code_lo = im->text_lo; g_code_hi = im->text_hi; }
     if (g_log_calls) fprintf(stderr, "a64run: loaded guest image %s\n", real);
@@ -600,10 +644,16 @@ Image *macho_load(const char *path, Image *loader) {
         if (access(up, R_OK) == 0) macho_load(up, im);
     }
 
-    // dependencies: arm64 libraries become guest images, everything else is native
+    // dependencies: arm64 libraries become guest images (unless a native build replaces them,
+    // see hostlibs.c), everything else is native
     for (int d = 0; d < im->ndylibs; d++) {
         char gpath[2048];
-        if (find_guest_dylib(im->dylib_names[d], im, gpath, sizeof gpath)) {
+        const char *gp = find_guest_dylib(im->dylib_names[d], im, gpath, sizeof gpath);
+        // (a path naming no file is not replaced: a leaf name only, as dlopen's search would find)
+        void *hh = (gp || !strchr(im->dylib_names[d], '/')) ? hostlib_open(gp, im->dylib_names[d], 0) : NULL;
+        if (hh) {
+            im->dylib_handles[d] = hh;
+        } else if (gp) {
             im->dylib_images[d] = macho_load(gpath, im);
         } else {
             im->dylib_handles[d] = dlopen(im->dylib_names[d], RTLD_LAZY | RTLD_GLOBAL);
@@ -628,13 +678,36 @@ Image *macho_load(const char *path, Image *loader) {
             uint32_t type = sec->flags & SECTION_TYPE;
             uint64_t a = sec->addr + im->slide;
             if (type == S_MOD_INIT_FUNC_POINTERS)
-                for (uint64_t o = 0; o < sec->size && im->ninits < 256; o += 8) im->inits[im->ninits++] = *(uint64_t *)(a + o);
+                for (uint64_t o = 0; o < sec->size; o += 8) add_init(im, *(uint64_t *)(a + o));
             if (type == 0x16 /* S_INIT_FUNC_OFFSETS */)
-                for (uint64_t o = 0; o < sec->size && im->ninits < 256; o += 4) im->inits[im->ninits++] = im->header + *(uint32_t *)(a + o);
+                for (uint64_t o = 0; o < sec->size; o += 4) add_init(im, im->header + *(uint32_t *)(a + o));
         }
     }
     // the file mapping stays: the export trie points into it
     return im;
+}
+
+// ---------------------------------------------------------------- guest dlopen support
+// The arm64 file a guest dlopen of `name` would load, or NULL (then it is a native library).
+const char *macho_find_guest_file(const char *name, Image *loader, char *out, size_t n) {
+    if (!loader && g_nimages) loader = g_images[0];
+    if (!loader) return NULL;
+    return find_guest_dylib(name, loader, out, n);
+}
+int macho_is_arm64_file(const char *path) { return file_exists(path) && is_arm64_macho(path); }
+Image *macho_image_for_handle(void *h) {
+    for (int i = 0; i < g_nimages; i++) if ((void *)g_images[i] == h) return g_images[i];
+    return NULL;
+}
+uint64_t macho_image_symbol(Image *im, const char *sym) { uint64_t a; return trie_lookup(im, sym, &a, 0) ? a : 0; }
+
+// main's arguments for the initializers of images the guest dlopens later
+static struct { int argc; char **argv, **envp, **apple; void *progvars; } g_iargs;
+void macho_set_init_args(int argc, char **argv, char **envp, char **apple, void *progvars) {
+    g_iargs.argc = argc; g_iargs.argv = argv; g_iargs.envp = envp; g_iargs.apple = apple; g_iargs.progvars = progvars;
+}
+void macho_init_late(Image *im, CPU *c) {
+    macho_run_initializers(im, c, g_iargs.argc, g_iargs.argv, g_iargs.envp, g_iargs.apple, g_iargs.progvars);
 }
 
 // Run initializers depth-first so libraries are ready before their users.

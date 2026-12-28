@@ -24,7 +24,7 @@
 //
 // usage: jitfuzz [--seed N] [--count N] [--case K] [--len N] [--repeat N] [--fp 0..100]
 //                [--extra P] [--branch P] [--raw P] [--rawmem P] [--ind] [--loops] [--unpred]
-//                [--noprefilter] [--hot N] [--verbose] [--dump] [--stop] [--inject]
+//                [--noprefilter] [--hot N] [--regs N] [--vregs N] [--verbose] [--dump] [--stop] [--inject]
 //   --case K    start at case K (a mismatch report gives --seed/--case/--len to rerun just it)
 //   --repeat N  run engine B N times on each sequence (so linked blocks and, with --hot, the
 //               switch from interpreting to translating are exercised); every run is compared.
@@ -40,9 +40,13 @@
 //   --ind       ADR + BR/BLR/RET to many targets;  --loops  backward counted loops
 //   --unpred    allow Rn == Rt with writeback (CONSTRAINED UNPREDICTABLE; both engines agree)
 //   --hot N     g_jit_hot for engine B (default 0: translate on first sight)
+//   --regs N / --vregs N   take the general / V registers of each sequence from N random ones
 //   --inject    self-test: corrupt one bit of engine B's result each run (every case must mismatch)
 // Exit status: 0 if there were no mismatches.
 #include "../../src/a64.h"
+// --regs N / --vregs N: draw registers from a small per-sequence pool (so that
+// Rd == Rn == Rm aliasing and register-cache pressure are common)
+static int g_rp, g_vrp, g_gpool[24], g_vpool[32];
 #include <setjmp.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -124,9 +128,10 @@ static int fixup_at[MAX_LEN * 4], fixup_kind[MAX_LEN * 4], fixup_target[MAX_LEN 
 enum { FX_B, FX_IMM19, FX_IMM14 };
 static void emit(uint32_t w) { if (nout < cap) out[nout++] = w; }
 
-static int D(void) { return R(24); }                        // destination GPR
-static int Dz(void) { return R(16) ? (int)R(24) : 31; }     // destination where 31 = xzr
-static int S(void) { static const int extra[] = { 26, 27, 28, 29, 30, 31 }; return R(5) ? (int)R(26) : extra[R(6)]; }
+static int D(void) { return g_rp ? g_gpool[R(g_rp)] : (int)R(24); }                        // destination GPR
+static int Dz(void) { return R(16) ? D() : 31; }     // destination where 31 = xzr
+static int S(void) { static const int extra[] = { 26, 27, 28, 29, 30, 31 }; if (g_rp && R(8)) return g_gpool[R(g_rp)]; return R(5) ? (int)R(26) : extra[R(6)]; }
+static int VR(void) { return g_vrp ? g_vpool[R(g_vrp)] : (int)R(32); }
 static int Ssp(void) { return R(12) ? S() : 31; }           // source where 31 = sp (reads only)
 
 static int valid_bitmask(int N, int imms, int immr, int sf) {
@@ -326,8 +331,74 @@ static void gen_ldst(void) {
 
 static void gen_fp(void) {
     int ft = R(2);    // 0 single, 1 double
-    int vd = R(32), vn = R(32), vm = R(32), va = R(32);
-    switch (R(28)) {
+    int vd = VR(), vn = VR(), vm = VR(), va = VR();
+    switch (R(36)) {
+    case 27: { // three different: SADDL UADDL SADDW UADDW SSUBL USUBL SSUBW USUBW SMLAL UMLAL SMLSL UMLSL SMULL UMULL
+        static const int op[] = { 0, 1, 2, 3, 8, 10, 12 };
+        emit(0x0E200000 | (R(2) << 30) | (R(2) << 29) | (R(3) << 22) | (vm << 16) | (op[R(7)] << 12) | (vn << 5) | vd); break;
+    }
+    case 28: { // SSHLL USHLL (any shift), SSRA
+        int es = R(3), e = 8 << es;
+        if (R(3)) emit(0x0F00A400 | (R(2) << 30) | (R(2) << 29) | ((e + R(e)) << 16) | (vn << 5) | vd);
+        else { es = R(4); e = 8 << es; emit(0x0F001400 | ((es == 3 ? 1 : R(2)) << 30) | ((2 * e - 1 - R(e)) << 16) | (vn << 5) | vd); }
+        break;
+    }
+    case 29: { // modified immediate: MOVI MVNI ORR BIC FMOV (vector)
+        int op = R(2), cmode = R(16), Q = R(2), imm8 = R(256);
+        if (op && cmode == 15) Q = 1;
+        emit(0x0F000400 | (Q << 30) | (op << 29) | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 31) << 5) | vd); break;
+    }
+    case 30: { // DUP (element), INS (element), SMOV, DUP (scalar element)
+        int es = R(4), idx = R(16 >> es), imm5 = ((idx << 1) | 1) << es;
+        switch (R(4)) {
+        case 0: emit(0x0E000400 | ((es == 3 ? 1 : R(2)) << 30) | (imm5 << 16) | (vn << 5) | vd); break;
+        case 1: emit(0x6E000400 | (imm5 << 16) | ((R(16 >> es) << es) << 11) | (vn << 5) | vd); break;
+        case 2: { if (es == 3) es = R(3); idx = R(16 >> es); imm5 = ((idx << 1) | 1) << es;
+                  emit(0x0E002C00 | ((es == 2 ? 1 : R(2)) << 30) | (imm5 << 16) | (vn << 5) | Dz()); break; }
+        default: emit(0x5E000400 | (imm5 << 16) | (vn << 5) | vd); break;
+        }
+        break;
+    }
+    case 31: // TBL TBX (1-4 table registers)
+        emit(0x0E000000 | (R(2) << 30) | (vm << 16) | (R(4) << 13) | (R(2) << 12) | (vn << 5) | vd); break;
+    case 32: { // LD1/ST1 (1-4 registers), LD4, LD1R, LD1/ST1 (one lane); offset 0 or post-index
+        int post = R(2), Q = R(2), size = R(4), L = R(2), base = 28, rm = 0;
+        if (post) { set_x27(16); base = 27; if (R(2)) { set_x26(); rm = 26; } else rm = 31; }
+        uint32_t w;
+        switch (R(4)) {
+        case 0: { static const int opc[] = { 7, 10, 6, 2 }; w = 0x0C000000 | (opc[R(4)] << 12); break; }
+        case 1: L = 1; Q = 1; if (size == 3) size = R(3); w = 0x0C000000; break;                 // LD4
+        case 2: L = 1; w = 0x0D00C000; break;                                                   // LD1R
+        default: { int sc = R(4), S = R(2); if (sc == 3) sc = 0;
+                   int sz = sc == 0 ? R(4) : sc == 1 ? 2 * R(2) : R(2);
+                   w = 0x0D000000 | (sc << 14) | (S << 12); size = sz; break; }
+        }
+        w |= (Q << 30) | (L << 22) | (size << 10) | (base << 5) | vd;
+        if (post) w |= (1 << 23) | (rm << 16);
+        emit(w); break;
+    }
+    case 33: { // SCVTF UCVTF FCVTZS (vector), fixed-point SCVTF UCVTF, FCVTL FCVTN, FADDP (vector)
+        int Q = R(2), U = R(2);
+        switch (R(6)) {
+        case 0: emit(0x0E21D800 | (Q << 30) | (U << 29) | (vn << 5) | vd); break;
+        case 1: emit(0x0F00E400 | (Q << 30) | (U << 29) | ((64 - 1 - R(32)) << 16) | (vn << 5) | vd); break;
+        case 2: { int sz = R(2); if (sz) Q = 1; emit(0x0EA1B800 | (Q << 30) | (U << 29) | (sz << 22) | (vn << 5) | vd); break; }
+        case 3: emit(0x0E617800 | (Q << 30) | (vn << 5) | vd); break;
+        case 4: emit(0x0E616800 | (Q << 30) | (vn << 5) | vd); break;
+        default: { int sz = R(2); if (sz) Q = 1; emit(0x2E20D400 | (Q << 30) | (sz << 22) | (vm << 16) | (vn << 5) | vd); break; }
+        }
+        break;
+    }
+    case 34: case 35: { // CMGT CMGE CMEQ CMLE CMLT #0, XTN2, more FMLA forms
+        int Q = R(2), size = R(4);
+        switch (R(3)) {
+        case 0: { static const int op5[] = { 0x08, 0x09, 0x0a }; int U = R(2), o = op5[R(U ? 2 : 3)]; if (size == 3) Q = 1;
+                  emit(0x0E200800 | (Q << 30) | (U << 29) | (size << 22) | (o << 12) | (vn << 5) | vd); break; }
+        case 1: emit(0x4E212800 | (R(3) << 22) | (vn << 5) | vd); break;
+        default: { int sz = R(2); if (sz) Q = 1; emit(0x0E20CC00 | (Q << 30) | (R(2) << 23) | (sz << 22) | (vm << 16) | (vn << 5) | vd); break; }
+        }
+        break;
+    }
     case 0: case 1: // FMUL FDIV FADD FSUB FMAX FMIN FMAXNM FMINNM FNMUL
         emit(0x1E200800 | (ft << 22) | (vm << 16) | (R(9) << 12) | (vn << 5) | vd); break;
     case 2: { // FMOV FABS FNEG FSQRT FCVT FRINT*
@@ -361,8 +432,9 @@ static void gen_fp(void) {
         emit((R(2) << 31) | ops[R(5)] | (ft << 22) | (R(2) << 16) | (vn << 5) | Dz()); break;
     }
     case 9: case 10: { // vector integer three-same
-        static const int opc[] = { 0x10, 0x10, 0x13, 0x03, 0x06, 0x07, 0x11, 0x0C, 0x0D, 0x01, 0x05, 0x00, 0x02, 0x04 };
-        int o = opc[R(14)], U = R(2), size = R(4), Q = R(2);
+        static const int opc[] = { 0x10, 0x10, 0x13, 0x03, 0x06, 0x07, 0x11, 0x0C, 0x0D, 0x01, 0x05, 0x00, 0x02, 0x04, 0x12, 0x17 };
+        int o = opc[R(16)], U = R(2), size = R(4), Q = R(2);
+        if (o == 0x12 && size == 3) size = 2;            // MLA MLS
         if (o == 0x13 && size == 3) size = 2;
         if (o == 0x13 && U) U = 0;                       // MUL (PMUL is not worth it)
         if ((o == 0x0C || o == 0x0D || o == 0x00 || o == 0x02 || o == 0x04) && size == 3) size = 2;  // max/min/hadd/rhadd/hsub
@@ -421,8 +493,9 @@ static void gen_fp(void) {
         default: emit(0x0F00A400 | ((1 << R(3)) << 19) | (vn << 5) | vd); break;
         }
         break;
-    case 18: // ADDV / UMAXV
-        if (R(2)) emit(0x0E31B800 | (1 << 30) | (R(3) << 22) | (vn << 5) | vd);
+    case 18: // ADDV / UMAXV / UADDLV
+        if (!R(3)) emit(0x2E303800 | (R(2) << 30) | (R(3) << 22) | (vn << 5) | vd);
+        else if (R(2)) emit(0x0E31B800 | (1 << 30) | (R(3) << 22) | (vn << 5) | vd);
         else emit(0x2E30A800 | (1 << 30) | (R(3) << 22) | (vn << 5) | vd);
         break;
     case 19: case 20: { // FP/SIMD loads and stores: STR/LDR B H S D Q (unsigned offset), LDUR/STUR q
@@ -494,7 +567,7 @@ static void sp_reset(void) {               // sp = x28 - 4096 - 16*k (always 16-
     }
 }
 static void gen_extra(void) {
-    int vd = R(32);
+    int vd = VR();
     switch (R(12)) {
     case 0: { // SIMD single register: unscaled/pre/post (x27 writeback), all sizes
         int k = R(5), L = R(2); int size = k == 4 ? 0 : k, opc = (k == 4 ? 2 : 0) | L;
@@ -801,6 +874,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--noprefilter")) g_noprefilter = 1;
         else if (!strcmp(a, "--rawmem") && v) { g_rawmem_pct = atoi(v); i++; }
         else if (!strcmp(a, "--hot") && v) { hot = atoi(v); i++; }
+        else if (!strcmp(a, "--regs") && v) { g_rp = atoi(v); if (g_rp > 24) g_rp = 24; i++; }
+        else if (!strcmp(a, "--vregs") && v) { g_vrp = atoi(v); if (g_vrp > 32) g_vrp = 32; i++; }
         else if (!strcmp(a, "--verbose") || !strcmp(a, "-v")) verbose = 1;
         else if (!strcmp(a, "--dump")) dump = 1;
         else if (!strcmp(a, "--stop")) stop = 1;
@@ -845,6 +920,8 @@ int main(int argc, char **argv) {
         uint64_t cs = seed * 1000003ull + (uint64_t)k;
         g_cur_seed = seed; g_cur_case = k; g_cur_len = len;
         rnd_seed(cs);
+        if (g_rp) { int p[24]; for (int i = 0; i < 24; i++) p[i] = i; for (int i = 0; i < g_rp; i++) { int j = i + (int)R(24 - i); int t = p[i]; p[i] = p[j]; p[j] = t; g_gpool[i] = p[i]; } }
+        if (g_vrp) { int p[32]; for (int i = 0; i < 32; i++) p[i] = i; for (int i = 0; i < g_vrp; i++) { int j = i + (int)R(32 - i); int t = p[i]; p[i] = p[j]; p[j] = t; g_vpool[i] = p[i]; } }
         int n = generate(g_code, len);
         if ((g_raw_pct || g_rawmem_pct) && !g_noprefilter) {   // replace data-processing words the interpreter rejects by NOPs
             static CPU scratch; int nullfd = open("/dev/null", O_WRONLY), saved = dup(2); dup2(nullfd, 2);

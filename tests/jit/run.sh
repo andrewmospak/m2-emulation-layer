@@ -11,6 +11,17 @@ LIST='sigexit|300000|OK|
 cflow||same|
 atomics||same|
 faults||same|
+regcache||same|
+regcache||same|A64RUN_JIT_HOT=0
+sigctx||same|
+sigctx||same|A64RUN_JIT_HOT=0
+midval||same|
+midval||same|A64RUN_JIT_HOT=0
+spsig||same|
+fpops||same|
+fpops||same|A64RUN_JIT_HOT=0
+callback||same|
+indthreads||same|
 pairfault||same|
 alarmcall|3000000|any|
 sigstorm|100000 1|any|

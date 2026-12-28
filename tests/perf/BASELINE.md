@@ -100,3 +100,60 @@ Notes
 | cppmap    | 0.894 | 0.344 |   2.6x | 0.547 | 0.048 |   7.2x |
 | objcmsg   | 0.568 | 0.340 |   1.7x | 0.640 | 0.034 |  10.0x |
 | swiftwork | 0.816 | 0.297 |   2.7x | 0.512 | 0.044 |   6.8x |
+
+## Register cache, flag liveness, wider SIMD coverage
+
+- Date: 2026-12-27, same machine and toolchain; load average ~3.5 from other work (expect +-15%)
+- Changes since the table above (all in `src/jit.c` unless noted):
+  - two-pass translation; per-block register cache: up to 9 general registers in host registers
+    and up to 11 V registers in xmm5-xmm15, loaded at block entry, stored at exits and around
+    helper calls; self-loops stay in registers; signals and faults write the host registers back
+    (`jit_fix_pc` now takes the signal context)
+  - NZCV liveness: a flag result is stored only if something may read it (looking past direct
+    branches into the successor code)
+  - direct register forms for the integer translators (lea/test/cmp on cached registers, cached
+    load/store bases and register offsets), host flags kept across loads, stores and moves
+  - FP: input NaN checks dropped (a NaN input gives a NaN result, which the result check sees),
+    out-of-line slow paths, a cheaper scalar result check, FMAX/FMIN/FMAXNM/FMINNM, FNMUL, FRINT*,
+    vector FADDP, FCVTL/FCVTN, vector and fixed-point SCVTF/UCVTF, vector FCVTZS, .2s forms
+  - SIMD integer: the widening family (SMLAL/UMLAL/SMULL/UADDW/USHLL/..., and the "2" forms),
+    MOVI/MVNI/ORR/BIC immediate, INS/UMOV/SMOV/DUP element, ADDV, UADDLV, CNT, TBL/TBX, MUL/MLA/MLS,
+    compares, min/max, ADDP, ZIP, XTN, ABS/NEG/NOT, SSRA/USRA; LD1/ST1 (1-4 registers, one lane),
+    LD1R, LD4
+  - indirect branches (RET, BR, BLR) try the last target of the site first
+  - bridge: host calls skip the guest-code and block checks for guest stack pointers, the
+    trampolines copy stack arguments 16 bytes at a time (`src/hostcall.S`), exc_take_pending
+    reads its thread-local state only when an exception is pending anywhere (`src/exc.m`),
+    no HostCtx memset in objc_msgSend's generic path (`src/objc.c`)
+- Command: `RUNS=5 tests/perf/run.sh` (RUNS=7 for the first five), `A64RUN_NOJIT=1 RUNS=3
+  tests/perf/run.sh`; "before" is the previous commit (050292e) measured the same day with
+  `RUNS=3` (cppmap) or back to back with `RUNS=5` (the rest). All outputs identical to native.
+
+| benchmark | interpreter s | before s | JIT s | vs before | native s | slowdown with JIT |
+|-----------|--------------:|---------:|------:|----------:|---------:|------------------:|
+| fib       | 1.180 | 0.097 | 0.085 | 1.14x | 0.019 | 4.5x |
+| hash      | 1.761 | 0.157 | 0.050 | 3.14x | 0.029 | 1.7x |
+| nbody     | 1.556 | 0.129 | 0.094 | 1.37x | 0.024 | 3.9x |
+| sieve     | 1.549 | 0.133 | 0.067 | 1.99x | 0.059 | 1.1x |
+| simdf     | 1.514 | 0.259 | 0.040 | 6.48x | 0.013 | 3.1x |
+| sort      | 1.227 | 0.447 | 0.411 | 1.09x | 0.073 | 5.6x |
+| strings   | 0.722 | 0.505 | 0.457 | 1.11x | 0.096 | 4.8x |
+| threads   | 1.236 | 0.420 | 0.370 | 1.14x | 0.323 | 1.1x |
+| cppmap    | 0.852 | 0.359 | 0.293 | 1.23x | 0.048 | 6.1x |
+| objcmsg   | 0.533 | 0.336 | 0.301 | 1.12x | 0.033 | 9.1x |
+| swiftwork | 0.771 | 0.302 | 0.300 | 1.01x | 0.042 | 7.1x |
+
+Steady state (larger inputs, one run each): fib 38 0.534 s vs 0.100 s native (5.3x), hash 30
+0.372 vs 0.215 (1.7x), simdf 25000 0.280 vs 0.084 (3.3x), nbody 2000000 0.660 vs 0.362 (1.8x),
+sieve 40 0.533 vs 0.520 (1.0x).
+
+Profile before -> after (`A64RUN_JIT_STATS=1`, helper calls executed):
+- simdf: 6.47M (SMLAL/SMLAL2 40%, UADDW/UADDW2 40%, USHLL 20%, then MOVI, INS, UMOV, FMOV vector,
+  ADDV, FCVTL2, UCVTF, MLA, TBL, LD4, LD1R) -> 251 (MUL .16b only)
+- hash: TBL .16b 94%, LD4 .16b 6% -> 0
+- nbody: few helpers before; the cost was ~100 host bytes per FP instruction (memory operands,
+  input NaN checks, inline slow paths); now 18k (UCVTF fixed-point from a W register)
+- fib: no helpers before or after; what remains is the block entry/exit traffic of calls and
+  returns, and NZCV stores where a return may read the flags
+- sort, strings, cppmap, objcmsg, swiftwork: time is in the bridge (host calls and native-to-guest
+  callbacks: argument scanning, the stack-argument copy, nesting levels), not in translated code

@@ -13,6 +13,13 @@ cc sigexit   "$S/sigexit.c" -O2
 cc cflow     "$S/cflow.c $S/cflow_asm.S" -O2
 cc atomics   "$S/atomics.c" -O2 -march=armv8.1-a
 cc faults    "$S/faults.c $S/faults_asm.S" -O1 -march=armv8.3-a
+cc regcache  "$S/regcache.c $S/regcache_asm.S" -O1 -march=armv8.1-a+crc
+cc sigctx    "$S/sigctx.c $S/sigctx_asm.S" -O1 -march=armv8.2-a+fp16
+cc midval    "$S/midval.c $S/midval_asm.S" -O1
+cc spsig     "$S/spsig.c $S/spsig_asm.S" -O1
+cc fpops     "$S/fpops.c" -O1 -march=armv8.2-a+fp16 -lm
+cc callback  "$S/callback.c" -O1
+cc indthreads "$S/indthreads.c" -O1
 cc alarmcall "$S/alarmcall.c" -O2
 cc sigstorm  "$S/sigstorm.c" -O2
 cc systest   "$S/systest.c" -O2

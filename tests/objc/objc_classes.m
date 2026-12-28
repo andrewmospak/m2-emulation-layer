@@ -716,10 +716,30 @@ static void test_blocks(void) {
     CHECK(dbl(21) == 42 && neg(5) == -5, "blocks in dictionary");
 }
 
+// The class objects the program's own code addresses directly (the _OBJC_CLASS_$_ symbol,
+// as compilers emit for classes defined in the same image) are the runtime's classes, not
+// copies: an object made from the symbol is a normal instance, the runtime finds the class
+// by name, and messages to it work.
+extern char DerivedClassSymbol __asm__("_OBJC_CLASS_$_Derived");
+extern char BaseMetaSymbol __asm__("_OBJC_METACLASS_$_Base");
+static void test_class_identity(void) {
+    STEP("class identity");
+    Class sym = (__bridge Class)(void *)&DerivedClassSymbol;
+    CHECK(sym == [Derived class], "_OBJC_CLASS_$_Derived %p, [Derived class] %p", (void *)&DerivedClassSymbol, (__bridge void *)[Derived class]);
+    CHECK(objc_getClass("Derived") == sym, "objc_getClass(\"Derived\") is not the class symbol");
+    CHECK(NSClassFromString(@"Derived") == sym, "NSClassFromString");
+    CHECK((__bridge Class)(void *)&BaseMetaSymbol == object_getClass([Base class]), "metaclass symbol");
+    id o = [[sym alloc] init];
+    CHECK(o && object_getClass(o) == [Derived class] && [o isKindOfClass:[Base class]], "instance of the class symbol");
+    CHECK([[sym description] isEqualToString:@"Derived"], "class description '%s'", [[sym description] UTF8String]);
+    CHECK(class_getSuperclass(sym) == [Base class], "superclass");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
         test_load_initialize();
+        test_class_identity();
         test_properties();
         test_inheritance();
         test_protocols_categories();

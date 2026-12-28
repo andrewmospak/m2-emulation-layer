@@ -8,6 +8,9 @@ const struct CSig g_csigs[] = {
 #if __has_include("csigs.inc")
 #include "csigs.inc"
 #endif
+#if __has_include("hostsigs.inc")
+#include "hostsigs.inc"
+#endif
     {NULL, NULL, 0}
 };
 const int g_ncsigs = sizeof g_csigs / sizeof *g_csigs - 1;
@@ -26,5 +29,35 @@ const struct CSig *csig_find(const char *name) {
     }
     for (size_t h = hstr(name) & (tabcap - 1); tab[h]; h = (h + 1) & (tabcap - 1))
         if (!strcmp(tab[h]->name, name)) return tab[h];
+    return NULL;
+}
+
+// Plain scalar C functions (csimple.inc, see tools/gen_csigs.py write_simple): name -> types.
+static const struct { const char *name, *types; } g_csimple[] = {
+#if __has_include("csimple.inc")
+#include "csimple.inc"
+#endif
+    {NULL, NULL}
+};
+static int cmp_simple(const void *k, const void *e) { return strcmp((const char *)k, *(const char *const *)e); }
+// Not in the SDK's public headers: the ARC and autorelease-pool entry points compiled code calls
+// (the objc_retain_xN variants with their own register conventions are left out on purpose).
+static const struct { const char *name, *types; } g_csimple_extra[] = {
+    {"objc_retain", "**"}, {"objc_release", "v*"}, {"objc_autorelease", "**"},
+    {"objc_retainAutorelease", "**"}, {"objc_retainAutoreleasedReturnValue", "**"},
+    {"objc_autoreleaseReturnValue", "**"}, {"objc_retainAutoreleaseReturnValue", "**"},
+    {"objc_unsafeClaimAutoreleasedReturnValue", "**"}, {"objc_claimAutoreleasedReturnValue", "**"},
+    {"objc_storeStrong", "v**"}, {"objc_retainBlock", "**"},
+    {"objc_loadWeakRetained", "**"}, {"objc_loadWeak", "**"}, {"objc_initWeak", "***"},
+    {"objc_storeWeak", "***"}, {"objc_destroyWeak", "v*"}, {"objc_copyWeak", "v**"}, {"objc_moveWeak", "v**"},
+    {"objc_autoreleasePoolPush", "*"}, {"objc_autoreleasePoolPop", "v*"},
+    {"objc_alloc", "**"}, {"objc_alloc_init", "**"}, {"objc_opt_new", "**"}, {"objc_opt_self", "**"},
+    {"objc_opt_class", "**"}, {"objc_opt_isKindOfClass", "B**"}, {"objc_opt_respondsToSelector", "B**"},
+    {NULL, NULL} };
+const char *csimple_find(const char *name) {
+    size_t n = sizeof g_csimple / sizeof *g_csimple - 1;
+    const void *e = bsearch(name, g_csimple, n, sizeof *g_csimple, cmp_simple);
+    if (e) return ((const char *const *)e)[1];
+    for (int i = 0; g_csimple_extra[i].name; i++) if (!strcmp(g_csimple_extra[i].name, name)) return g_csimple_extra[i].types;
     return NULL;
 }

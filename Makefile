@@ -1,7 +1,7 @@
 CC      ?= clang
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu11 -Wall -Wno-unused-function -mcx16 -arch x86_64
-SRC      = src/main.c src/cpu.c src/jit.c src/simd.c src/bridge.c src/macho.c src/abi.c src/objc.c src/csigs.c src/exec.c src/exc.m src/hostcall.S
+SRC      = src/main.c src/cpu.c src/jit.c src/simd.c src/bridge.c src/macho.c src/abi.c src/objc.c src/csigs.c src/hostlibs.c src/exec.c src/exc.m src/hostcall.S
 LDLIBS   = -lobjc -framework Foundation -framework CoreFoundation
 
 TESTS    = $(patsubst tests/%.c,build/tests/%,$(wildcard tests/*.c)) \
@@ -9,7 +9,7 @@ TESTS    = $(patsubst tests/%.c,build/tests/%,$(wildcard tests/*.c)) \
 
 all: build/a64run
 
-build/a64run: $(SRC) src/a64.h $(wildcard src/csigs.inc)
+build/a64run: $(SRC) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
@@ -32,6 +32,7 @@ check: build/a64run build/jitfuzz tests objc-tests
 	@./tests/objc/run.sh
 	@./tests/jit/run.sh
 	@./tests/jitfuzz/check.sh
+	@./tests/hostlibs/run.sh
 	@if command -v swiftc >/dev/null 2>&1; then ./tests/swift/run.sh; else echo "swift tests skipped (no swiftc)"; fi
 
 # Benchmarks (not part of check): tests/perf/run.sh [name...], RUNS=n, A64RUN_NOJIT=1 passes through
@@ -39,7 +40,7 @@ perf: build/a64run
 	@./tests/perf/run.sh $(PERF)
 
 # Differential fuzzer: interpreter (g_nojit=1) against the normal engine (g_nojit=0)
-build/jitfuzz: tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) src/a64.h $(wildcard src/csigs.inc)
+build/jitfuzz: tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) $(LDLIBS)
 

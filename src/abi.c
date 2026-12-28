@@ -19,6 +19,9 @@ typedef struct {
     int complex;            // too many members / unions / bitfields: treat as plain bytes
     int valist;             // x86 va_list parameter (array of __va_list_tag)
     int unsupported;        // SIMD vector etc.: do not marshal
+    struct Sig *cb;         // function pointer with a known signature (^?<sig>, hostsigs.inc)
+    int outptr;             // a pointer to a pointer (^^...): may receive a function pointer
+    int ptr;                // any pointer (data, string, function, block, object)
 } AType;
 struct Sig { AType ret; int nargs; AType arg[32]; int unsupported; };
 
@@ -76,14 +79,29 @@ static const char *parse_type(const char *p, AType *t) {
     case 'f': scalar(t, K_FLT, 4, 0); return p + 1;
     case 'd': case 'D': scalar(t, K_DBL, 8, 0); return p + 1;  // long double is double on arm64
     case 'v': memset(t, 0, sizeof *t); t->kind = K_VOID; return p + 1;
-    case '*': case '#': case ':': case '%': scalar(t, K_INT, 8, 0); return p + 1;
-    case '?': scalar(t, K_INT, 8, 0); return p + 1;
+    case '*': case '#': case ':': case '%': scalar(t, K_INT, 8, 0); t->ptr = 1; return p + 1;
+    case '?': scalar(t, K_INT, 8, 0); t->ptr = 1; return p + 1;
     case '@':
-        scalar(t, K_INT, 8, 0); p++;
+        scalar(t, K_INT, 8, 0); t->ptr = 1; p++;
         if (*p == '?') { p++; if (*p == '<') { int depth = 0; do { if (*p == '<') depth++; else if (*p == '>') depth--; p++; } while (*p && depth); } }
         else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
         return p;
-    case '^': scalar(t, K_INT, 8, 0); p++; if (*p == '?') return p + 1; return skip_type(p);
+    case '^':
+        scalar(t, K_INT, 8, 0); t->ptr = 1; p++;
+        if (*p == '^') t->outptr = 1;
+        if (*p == '?') {
+            p++;
+            if (*p == '<') {   // ^?<sig>: a callback whose signature is known
+                const char *q = p + 1; int depth = 1;
+                while (*q && depth) { if (*q == '<') depth++; else if (*q == '>') depth--; if (depth) q++; }
+                char *inner = strndup(p + 1, q - (p + 1));
+                t->cb = sig_parse(inner);
+                free(inner);
+                p = *q ? q + 1 : q;
+            }
+            return p;
+        }
+        return skip_type(p);
     case 'b': scalar(t, K_INT, 4, 0); p++; while (isdigit((unsigned char)*p)) p++; t->complex = 1; return p;
     case '[': {
         p++; int n = 0; while (isdigit((unsigned char)*p)) n = n * 10 + (*p++ - '0');
@@ -175,9 +193,32 @@ static int x86_classify(const AType *t, int cls[2]) {
     return n;
 }
 
+// A function whose parameters and result are all scalars, with every parameter in a register on
+// both sides (at most 6 integer, 8 FP): 1 | integer parameter count << 1 | pointer mask << 4 (bit i:
+// integer parameter i is a pointer). 0 if the generic path is needed.
+int abi_simple_plan(const Sig *s) {
+    if (!s || s->unsupported) return 0;
+    const AType *r = &s->ret;
+    if (r->kind == K_STRUCT || r->unsupported || r->valist || (r->kind == K_INT && r->size > 8)) return 0;
+    int ni = 0, nf = 0, mask = 0;
+    for (int i = 0; i < s->nargs; i++) {
+        const AType *t = &s->arg[i];
+        if (t->unsupported || t->valist || t->complex) return 0;
+        if (t->kind == K_INT && t->size <= 8) { if (t->ptr) mask |= 1 << ni; ni++; }
+        else if (t->kind == K_FLT || t->kind == K_DBL) nf++;
+        else return 0;
+        if (t->cb && abi_needs_marshal(t->cb)) return 0;
+    }
+    if (ni > 6 || nf > 8) return 0;
+    return 1 | ni << 1 | mask << 4;
+}
+int abi_has_outptr(const Sig *s) {   // a T ** parameter (a getter may store a function pointer there)
+    for (int i = 0; i < s->nargs; i++) if (s->arg[i].outptr) return 1;
+    return 0;
+}
 int abi_needs_marshal(const Sig *s) {
     if (!s || s->unsupported) return 0;
-    for (int i = 0; i < s->nargs; i++) if (s->arg[i].valist) return 1;
+    for (int i = 0; i < s->nargs; i++) if (s->arg[i].valist || (s->arg[i].cb && abi_needs_marshal(s->arg[i].cb))) return 1;
     if (s->ret.kind == K_STRUCT) return 1;
     int ni = 0, nf = 0;
     for (int i = 0; i < s->nargs; i++) {
@@ -201,6 +242,16 @@ static uint64_t ext(const uint8_t *b, const AType *t) {
 static uint64_t align_up(uint64_t v, uint64_t a) { return a ? (v + a - 1) / a * a : v; }
 
 // ---------------------------------------------------------------- guest -> host
+// Word k of a struct passed by value to native code: a guest function pointer in a pointer
+// field (ov_callbacks, ...) becomes a native C stub, as a pointer argument does.
+static uint64_t struct_word(const AType *t, int k, uint64_t w) {
+    if (t->complex) return w;
+    for (int i = 0; i < t->nsc; i++)
+        if (t->sc[i].off == k * 8 && t->sc[i].size == 8 && t->sc[i].kind == K_INT)
+            return is_guest_text(w) ? bridge_host_ptr_for_guest_fn(w) : w;
+    return w;
+}
+
 void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
     uint8_t arena[8192]; size_t used = 0;
     const uint8_t *src[32];
@@ -265,7 +316,11 @@ void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
                 uint32_t *va = (uint32_t *)(arena + used); used += 24;
                 va[0] = 48; va[1] = 176; memcpy(va + 2, &v, 8); memset(va + 4, 0, 8);
                 v = (uint64_t)va;
-            } else if (t->size == 8) v = bridge_prepare_ptr(v);
+            } else if (t->size == 8) {
+                // a guest callback whose signature needs marshalling gets a stub made for it
+                if (t->cb && is_guest_text(v) && abi_needs_marshal(t->cb)) v = abi_host_stub(v, t->cb);
+                else v = bridge_prepare_ptr(v);
+            }
             if (gi < 6) ctx.i[gi++] = v; else ctx.stk[ns++] = v;
         }
         else if (t->kind == K_FLT || t->kind == K_DBL) { uint64_t v = 0; memcpy(&v, b, t->size); if (fi < 8) ctx.f[fi++] = v; else ctx.stk[ns++] = v; }
@@ -276,11 +331,11 @@ void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
             if (n && gi + needi <= 6 && fi + needf <= 8) {
                 for (int k = 0; k < n; k++) {
                     uint64_t w = 0; memcpy(&w, b + k * 8, (t->size - k * 8) < 8 ? (t->size - k * 8) : 8);
-                    if (cls[k] == C_INT) ctx.i[gi++] = w; else ctx.f[fi++] = w;
+                    if (cls[k] == C_INT) ctx.i[gi++] = struct_word(t, k, w); else ctx.f[fi++] = w;
                 }
             } else {
                 int words = (t->size + 7) / 8;
-                for (int k = 0; k < words && ns < 64; k++) { uint64_t w = 0; memcpy(&w, b + k * 8, (t->size - k * 8) < 8 ? (t->size - k * 8) : 8); ctx.stk[ns++] = w; }
+                for (int k = 0; k < words && ns < 64; k++) { uint64_t w = 0; memcpy(&w, b + k * 8, (t->size - k * 8) < 8 ? (t->size - k * 8) : 8); ctx.stk[ns++] = struct_word(t, k, w); }
             }
         }
     }
@@ -293,6 +348,15 @@ void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
     }
     ctx.nstk = ns;
     a64_hostcall_safe((void *)fn, &ctx);
+
+    // A guest function the library hands back (a result, or through a T ** parameter) was given
+    // to it as a host stub: the guest gets its own function again, as natively.
+    for (int i = 0; i < s->nargs; i++)
+        if (s->arg[i].outptr && src[i]) {
+            uint64_t p = ext(src[i], &s->arg[i]), g;
+            if (p && (g = bridge_guest_for_stub(*(uint64_t *)p))) *(uint64_t *)p = g;
+        }
+    if (s->ret.kind == K_INT && s->ret.size == 8) { uint64_t g = bridge_guest_for_stub(ctx.rax); if (g) ctx.rax = g; }
 
     const AType *r = &s->ret;
     if (r->kind == K_INT) c->x[0] = r->size < 8 ? ext((uint8_t *)&ctx.rax, r) : ctx.rax;
@@ -318,7 +382,9 @@ void abi_call_host(CPU *c, uint64_t fn, const Sig *s, int nfixed) {
 
 // ---------------------------------------------------------------- host -> guest
 typedef struct { uint64_t g; const Sig *sig; uint64_t h; } AStub;
-#define ASTUB_CAP 32768
+#define ASTUB_CAP_LOG2 17
+#define ASTUB_CAP (1u << ASTUB_CAP_LOG2)
+#define ASTUB_REGION ((size_t)ASTUB_CAP * 32)
 static AStub astubs[ASTUB_CAP];
 static uint8_t *astub_mem; static size_t astub_used;
 static pthread_mutex_t astub_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -326,14 +392,19 @@ extern void a64_cb_entry_sig(void);
 
 uint64_t abi_host_stub(uint64_t gfn, const Sig *sig) {
     pthread_mutex_lock(&astub_lock);
-    if (!astub_mem) astub_mem = mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
-    uint64_t h = ((gfn ^ (uint64_t)sig) * 0x9E3779B97F4A7C15ull) >> 49;
+    if (!astub_mem) astub_mem = mmap(NULL, ASTUB_REGION, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    uint64_t h = ((gfn ^ (uint64_t)sig) * 0x9E3779B97F4A7C15ull) >> (64 - ASTUB_CAP_LOG2);
     AStub *e = NULL;
-    for (int i = 0; i < ASTUB_CAP; i++) {
+    for (uint32_t i = 0; i < ASTUB_CAP; i++) {
         e = &astubs[(h + i) & (ASTUB_CAP - 1)];
         if ((e->g == gfn && e->sig == sig) || !e->g) break;
     }
     if (e->g != gfn || e->sig != sig) {
+        if (e->g || astub_used + 32 > ASTUB_REGION) {   // full (never overrun the table or the region)
+            static int warned; if (!warned) { warned = 1; fprintf(stderr, "a64run: too many signature callback stubs; further ones use the generic convention\n"); }
+            pthread_mutex_unlock(&astub_lock);
+            return bridge_host_ptr_for_guest_fn(gfn);
+        }
         uint8_t *p = astub_mem + astub_used; astub_used += 32;
         uint64_t entry = (uint64_t)a64_cb_entry_sig, sp = (uint64_t)sig;
         p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gfn, 8);     // movabs r11, gfn
@@ -355,8 +426,7 @@ uint64_t abi_guest_for_stub(uint64_t h) {
 }
 
 void a64_callback_sig(uint64_t gaddr, uint64_t *frame, const uint64_t *stk, const Sig *s) {
-    CPU *c = cur_cpu;
-    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    CPU *c = a64_thread_cpu();
     uint8_t arena[8192]; size_t used = 0;
     const uint8_t *src[32];
     int gi = 0, fi = 0;
@@ -430,6 +500,18 @@ void a64_callback_sig(uint64_t gaddr, uint64_t *frame, const uint64_t *stk, cons
                 if (rcls[k] == C_INT) frame[ii++ == 0 ? 0 : 1] = w; else frame[ff++ == 0 ? 6 : 7] = w;
             }
         }
+    }
+}
+
+// The x register (0-7) each parameter of s is passed in on arm64, or -1 (FP register, stack).
+void abi_sig_int_regs(const Sig *s, int *reg, int n) {
+    int ngrn = 0;
+    for (int i = 0; i < n; i++) reg[i] = -1;
+    for (int i = 0; i < s->nargs && i < n; i++) {
+        const AType *t = &s->arg[i]; Kind ek;
+        if (t->kind == K_INT) { if (ngrn < 8) reg[i] = ngrn++; }
+        else if (t->kind == K_STRUCT && !hfa(t, &ek)) ngrn += t->size > 16 ? 1 : (t->size + 7) / 8;
+        if (ngrn > 8) ngrn = 8;
     }
 }
 

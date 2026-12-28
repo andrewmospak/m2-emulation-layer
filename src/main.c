@@ -34,16 +34,32 @@ static void crash_handler(int sig, siginfo_t *si, void *uc) {
     if (c) {
         Image *im = image_for_addr(c->pc - 4);
         fprintf(stderr, "  guest pc=0x%llx", (unsigned long long)(c->pc - 4));
-        if (im) fprintf(stderr, " (image offset 0x%llx)", (unsigned long long)(c->pc - 4 - im->header));
+        if (im) {
+            const char *b = strrchr(im->path, '/'); uint64_t st = 0; const char *sn = guest_symbol_at(c->pc - 4, &st);
+            fprintf(stderr, " (%s+0x%llx", b ? b + 1 : im->path, (unsigned long long)(c->pc - 4 - im->header));
+            if (sn) fprintf(stderr, ", %s+0x%llx", sn, (unsigned long long)(c->pc - 4 - st));
+            fputc(')', stderr);
+        }
         fprintf(stderr, " lr=0x%llx sp=0x%llx\n", (unsigned long long)c->x[30], (unsigned long long)c->sp);
         Dl_info di;
         if (!im && dladdr((void *)c->pc, &di) && di.dli_sname) fprintf(stderr, "  inside native function %s (%s)\n", di.dli_sname, di.dli_fname);
         Image *lim = image_for_addr(c->x[30]);
-        if (lim) fprintf(stderr, "  called from guest image offset 0x%llx\n", (unsigned long long)(c->x[30] - 4 - lim->header));
+        if (lim) { const char *b = strrchr(lim->path, '/'); fprintf(stderr, "  called from %s+0x%llx\n", b ? b + 1 : lim->path, (unsigned long long)(c->x[30] - 4 - lim->header)); }
         for (int i = 0; i < 31; i += 4)
             fprintf(stderr, "  x%-2d=%016llx x%-2d=%016llx x%-2d=%016llx x%-2d=%016llx\n",
                     i, (unsigned long long)c->x[i], i + 1, (unsigned long long)c->x[i + 1],
                     i + 2, (unsigned long long)c->x[i + 2], i + 3, (unsigned long long)(i + 3 < 31 ? c->x[i + 3] : 0));
+        uint64_t fp = c->x[29];   // the guest's frame chain (x29 records), while it stays in the guest stack
+        for (int k = 0; k < 24 && fp >= c->stack_lo && fp + 16 <= c->stack_hi && !(fp & 7); k++) {
+            uint64_t ra = ((uint64_t *)fp)[1]; Image *ri = image_for_addr(ra);
+            uint64_t st = 0; const char *sn = ri ? guest_symbol_at(ra, &st) : NULL;
+            const char *base = ri ? strrchr(ri->path, '/') : NULL;
+            fprintf(stderr, "  #%-2d %s+0x%llx", k, ri ? (base ? base + 1 : ri->path) : "?", (unsigned long long)(ri ? ra - ri->header : ra));
+            if (sn) fprintf(stderr, " (%s+0x%llx)", sn, (unsigned long long)(ra - st));
+            fputc('\n', stderr);
+            if (((uint64_t *)fp)[0] <= fp) break;
+            fp = ((uint64_t *)fp)[0];
+        }
     }
     signal(sig, SIG_DFL);
     raise(sig);
@@ -117,13 +133,14 @@ int main(int argc, char **argv, char **envp) {
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
         fprintf(stderr,
                 "usage: a64run <arm64 program or App.app> [args...]\n"
-                "  A64RUN_LOG=1    log calls into native libraries\n"
+                "  A64RUN_LOG=1    log calls into native libraries (2: registers, 3: also string arguments)\n"
                 "  A64RUN_TRACE=1  trace every guest instruction (very slow)\n"
                 "  A64RUN_NOJIT=1  use only the plain interpreter\n"
+                "  A64RUN_HOSTLIBS=0  emulate app-bundled libraries even when a native build exists\n"
                 "  A64RUN_JDK_DIR  where to look for native x86_64 Java homes (default ~/.a64run/jdk)\n");
         return 2;
     }
-    g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
+    g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 2 ? 3 : atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
     g_trace = getenv("A64RUN_TRACE") != NULL;
     const char *nj = getenv("A64RUN_NOJIT");
     g_nojit = nj && *nj && strcmp(nj, "0") != 0;   // set, and neither empty nor "0"
@@ -135,6 +152,23 @@ int main(int argc, char **argv, char **envp) {
 
     char path[PATH_MAX];
     resolve_target(argv[1], path, sizeof path);
+
+    // The main bundle (NSBundle.mainBundle, CFBundleGetMainBundle, Bundle.main) of a guest app
+    // must be the app's own, not a64run's directory: resources, Info.plist, bundle identifier and
+    // defaults domain come from it. CoreFoundation takes the process path from $CFProcessPath,
+    // read once while it initializes, before main. So a64run starts itself again once with it
+    // set (only for programs inside a bundle), and removes it before the guest's environment is
+    // built, so neither the guest nor its children see it.
+    if (getenv("A64RUN_CFPP")) {
+        unsetenv("A64RUN_CFPP"); unsetenv("CFProcessPath");
+    } else if (strstr(path, ".app/Contents/MacOS/") && !getenv("CFProcessPath") && !getenv("A64RUN_NO_BUNDLE_PATH")) {
+        char self[PATH_MAX]; uint32_t sz = sizeof self;
+        if (_NSGetExecutablePath(self, &sz) == 0) {
+            setenv("CFProcessPath", path, 1); setenv("A64RUN_CFPP", "1", 1);
+            execv(self, argv);
+            unsetenv("CFProcessPath"); unsetenv("A64RUN_CFPP");   // exec failed: carry on without
+        }
+    }
 
     // Where this a64run lives, for starting arm64 children under it (exec.c).
     // The guest's _NSGetExecutablePath reports the guest program instead.
@@ -200,6 +234,7 @@ int main(int argc, char **argv, char **envp) {
     struct { uint64_t mh; int *argc; char ***argv; char ***envp; char **prog; } progvars =
         { im->header, _NSGetArgc(), _NSGetArgv(), _NSGetEnviron(), _NSGetProgname() };
 
+    macho_set_init_args(gargc, gargv, envp, apple, &progvars);
     macho_run_initializers(im, c, gargc, gargv, envp, apple, &progvars);
 
     GuestArgs a; memset(&a, 0, sizeof a);

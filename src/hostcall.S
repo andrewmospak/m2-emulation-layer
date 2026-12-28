@@ -20,14 +20,17 @@ _a64_hostcall:
     .cfi_offset %r12, -32
     movq    %rsi, %rbx
     movq    %rdi, %r12
-    movq    112(%rbx), %rcx
-    testq   $1, %rcx
-    jz      1f
-    subq    $8, %rsp
-1:  testq   %rcx, %rcx
-    jz      2f
-    decq    %rcx
-    pushq   152(%rbx,%rcx,8)
+    movq    112(%rbx), %rcx        # nstk words from stk, 16 bytes at a time (an odd count
+    leaq    1(%rcx), %rax          # copies one more word, into the alignment pad; stk is
+    andq    $-2, %rax              # followed by other HostCtx fields, so the read stays inside)
+    shlq    $3, %rax
+    subq    %rax, %rsp
+    xorl    %eax, %eax
+1:  cmpq    %rcx, %rax
+    jae     2f
+    movups  152(%rbx,%rax,8), %xmm0
+    movups  %xmm0, (%rsp,%rax,8)
+    addq    $2, %rax
     jmp     1b
 2:  movq    48(%rbx), %xmm0
     movq    56(%rbx), %xmm1
@@ -166,14 +169,17 @@ _a64_hostcall_swift:
     subq    $8, %rsp
     movq    %rsi, %rbx
     movq    %rdi, %r15
-    movq    112(%rbx), %rcx
-    testq   $1, %rcx
-    jz      1f
-    subq    $8, %rsp
-1:  testq   %rcx, %rcx
-    jz      2f
-    decq    %rcx
-    pushq   152(%rbx,%rcx,8)
+    movq    112(%rbx), %rcx        # nstk words from stk, 16 bytes at a time (an odd count
+    leaq    1(%rcx), %rax          # copies one more word, into the alignment pad; stk is
+    andq    $-2, %rax              # followed by other HostCtx fields, so the read stays inside)
+    shlq    $3, %rax
+    subq    %rax, %rsp
+    xorl    %eax, %eax
+1:  cmpq    %rcx, %rax
+    jae     2f
+    movups  152(%rbx,%rax,8), %xmm0
+    movups  %xmm0, (%rsp,%rax,8)
+    addq    $2, %rax
     jmp     1b
 2:  movq    48(%rbx), %xmm0
     movq    56(%rbx), %xmm1

@@ -22,8 +22,12 @@ and `~/Library/Java/JavaVirtualMachines`). Programs started by native code
 (`NSTask`, `system`, `popen`) are not seen and still fail with "bad CPU type".
 
 Debugging: `A64RUN_LOG=1` logs every call into native libraries (`A64RUN_LOG=2`
-also logs arguments and results), and `A64RUN_TRACE=1` traces every guest
-instruction (very slow). `A64RUN_NOJIT=1` selects the plain interpreter.
+also logs arguments and results, `A64RUN_LOG=3` also the arguments that are C
+strings), `A64RUN_LOG_OBJC=1` logs every Objective-C message the guest sends
+(`=2` adds `NSString` arguments), and `A64RUN_TRACE=1` traces every guest
+instruction (very slow). `A64RUN_NOJIT=1` selects the plain interpreter. When
+the guest crashes, a64run prints its registers and the guest's frame-pointer
+chain (image+offset and nearest symbol for each return address).
 
 ## The arm64 runtime libraries
 
@@ -57,16 +61,32 @@ redirected there.
   rebase/bind, follows the export trie (including re-exports), and resolves
   `@rpath`, `@executable_path` and `@loader_path`. arm64 dylibs (embedded
   frameworks, the runtime above) become guest images; system libraries stay
-  native. Initializers run depth-first.
+  native. Initializers run depth-first, every one of them in order (a large
+  C++ library such as Noesis has hundreds of `__init_offsets` entries).
 - **CPU** (`src/cpu.c`, `src/simd.c`): an AArch64 interpreter covering the
   integer, branch, load/store, atomic (LSE and exclusives), floating-point and
   most Advanced SIMD instructions. Guest memory is host memory, so pointers
   pass unchanged between guest code and native code.
 - **JIT** (`src/jit.c`): by default guest code runs as x86-64 code translated
   one basic block at a time (up to 128 instructions, ending at a branch).
-  - Guest registers stay in the CPU struct (`rbx` holds it); NZCV is stored
-    as bytes, and the host flags of a compare are reused directly by a
-    following `B.cond`/`CSEL`/`CCMP`.
+  - Each block is translated twice: a first pass counts how often each guest
+    register is used and where NZCV is read; the second emits the code. The
+    most used general registers (up to 9) live in host registers and the
+    most used V registers (up to 11) in xmm5-xmm15 for the whole block: the
+    block's entry loads them from the CPU struct (`rbx` holds it), every
+    exit stores the ones the block writes, and a block that branches to its
+    own start loops without leaving the host registers. Around a helper
+    call they are stored and reloaded. A signal or fault inside the block
+    writes the host registers back to the CPU struct (`jit_fix_pc` reads
+    them from the signal context), except where the CPU struct is the
+    current copy (block entry, helper calls), so a guest handler, longjmp or
+    fault report sees the same registers as with the interpreter.
+  - NZCV is stored (as bytes) only where something may read it: an
+    instruction's flags are dropped when a later instruction in the block,
+    or the code after a direct branch, sets them again before any read.
+    Returns, indirect branches and calls into the interpreter count as
+    reads. The host flags of a compare are used directly by a following
+    `B.cond`/`CSEL`/`CCMP`, also across loads, stores and moves.
   - Translated natively: integer ALU, shifts, bitfields, conditional
     select/compare, multiply/divide (with arm divide-by-zero and overflow
     results), CLZ/REV, PC-relative addressing, all branches, GPR and SIMD
@@ -74,16 +94,26 @@ redirected there.
     offset, literal), LDAR/STLR/LDAPR, CAS, and the LSE atomics LDADD, SWP,
     LDCLR, LDEOR and LDSET (`lock xadd`, `xchg` and `lock cmpxchg`). Barriers
     become a fence only where x86-64's ordering needs one.
-  - Common FP/SIMD forms are translated natively too: FMOV, FABS/FNEG,
-    FCSEL, vector logical ops, BSL/BIT/BIF, EXT, DUP, integer vector
-    ADD/SUB/CMEQ and shifts by immediate (all exact bit operations), and FP
-    arithmetic (scalar and .4s/.2d FADD/FSUB/FMUL/FDIV, FMADD family and
-    vector FMLA/FMLS with FMA3, FSQRT, FCMP, conversions, by-element
-    FMUL/FMLA/FMLS, FADDP, FCMxx). The host result is used only where it is
-    bit-identical to the interpreter's: round to nearest with FZ and DN clear
-    (checked once per run of FP instructions), no NaN inputs, and no NaN or
-    subnormal-range results. Anything else takes a slow path through the
-    interpreter for that one instruction.
+  - Common FP/SIMD forms are translated natively too (SSE4.1/SSSE3, FMA3
+    where present, checked with cpuid): FMOV, FABS/FNEG, FCSEL, vector
+    logical ops, BSL/BIT/BIF, EXT, DUP/INS/UMOV/SMOV, MOVI/MVNI/ORR/BIC
+    (immediate), integer vector ADD/SUB/MUL/MLA/MLS, compares, min/max,
+    ADDP, ABS/NEG/NOT, shifts by immediate (with SSRA/USRA), the widening
+    SADDL/UADDL/SADDW/UADDW/SSUBL/USUBL/SSUBW/USUBW/SMLAL/UMLAL/SMLSL/UMLSL/
+    SMULL/UMULL (and the "2" forms), SXTL/UXTL/SSHLL/USHLL, XTN, ZIP1/ZIP2,
+    TBL/TBX (1-4 registers), ADDV, UADDLV, CNT, LD1/ST1 (1-4 registers,
+    one lane), LD1R and LD4 (all exact bit operations), and FP arithmetic
+    (scalar and vector FADD/FSUB/FMUL/FDIV/FMAX/FMIN/FMAXNM/FMINNM, FNMUL,
+    FMADD family and vector FMLA/FMLS with FMA3, FSQRT, FRINTN/P/M/Z/X/I,
+    FCMP, SCVTF/UCVTF (also vector and fixed-point), FCVTZS (also vector),
+    FCVT, FCVTL/FCVTN, by-element FMUL/FMLA/FMLS, FADDP, FCMxx). The host
+    result is used only where it is bit-identical to the interpreter's:
+    round to nearest with FZ and DN clear (checked once per run of FP
+    instructions), no NaN or +-min-normal results (a NaN input always gives
+    a NaN result, so inputs need no check; compares and min/max check their
+    inputs), and only where the native attempt raises no exception flag
+    that Arm would not. Anything else takes a slow path, out of line after
+    the block, through the interpreter for that one instruction.
   - Everything else (other FP/SIMD instructions, exclusives, LDSMAX-style
     atomics, system instructions) calls the interpreter for that one
     instruction, so the JIT and the interpreter always agree.
@@ -92,8 +122,11 @@ redirected there.
     runs once, such as start-up code, is interpreted, which is cheaper than
     translating it.
   - Blocks are chained: a direct branch jumps through an 8-byte slot that the
-    dispatcher points at the target block once it exists, and an indirect
-    branch probes the block hash table inline. Translation is lazy and
+    dispatcher points at the target block once it exists. An indirect
+    branch (BR, BLR, RET) first compares with the last target seen at that
+    site (a cell outside the code, so a return to the usual caller is a
+    compare and a well-predicted jump), then probes the block hash table
+    inline. Translation is lazy and
     guarded by a lock (lookups are lock-free), so threads share one cache.
     Signals stay unblocked while translating (a handler that runs guest code
     on that thread interprets), and the lock is taken around `fork()` so a
@@ -103,9 +136,22 @@ redirected there.
     of the instruction that was running (a per-block offset table), so guest
     signal handlers see the same context as with the interpreter. For a
     faulting load or store, the guest's signal context reports the pc of that
-    instruction, as on real hardware.
+    instruction, as on real hardware. An asynchronous signal reports the
+    general and V registers and the pc exactly at an instruction boundary,
+    except that the destinations of the instruction in progress can each
+    show its old or its new value (also with the interpreter), and NZCV is
+    reported as of the last flag-setting instruction the block stored (the
+    JIT keeps flags in host flags across a block; with the interpreter it is
+    exact). `tests/jit/sigctx.c` checks this.
   - `A64RUN_NOJIT=1` (or `A64RUN_TRACE`) runs the plain interpreter;
-    `A64RUN_JITSTATS=1` prints block and helper counts at exit.
+    `A64RUN_JIT_STATS=1` (or `A64RUN_JITSTATS=1`) prints block and helper
+    counts at exit, with the 40 most executed instruction classes that went
+    through the interpreter (count, encoding, symbol). `A64RUN_JIT_DUMP=file`
+    writes every block's x86-64 code as an assembler file at exit (assemble
+    with `clang -c -arch x86_64` and read with `objdump -d`).
+    `A64RUN_JIT_NOREGS=1` turns the register cache off and
+    `A64RUN_JIT_NOVREGS=1` the V-register cache and the SSE4.1 forms (both
+    for debugging).
 - **Bridge** (`src/bridge.c`, `src/abi.c`, `src/hostcall.S`): imports are
   bound directly to the native x86_64 functions in macOS's own libraries.
   Jumping outside guest code becomes a native call.
@@ -116,6 +162,13 @@ redirected there.
     come from `src/csigs.inc`, about 1000 SDK functions, generated by
     `tools/gen_csigs.py` from the SDK headers. Objective-C methods use the
     runtime's own method type encodings.
+  - Plain scalar functions of libSystem and CoreFoundation (about 3400, in
+    `src/csimple.inc`, also written by `tools/gen_csigs.py`) and the ARC
+    entry points take a short path: only the arguments declared as pointers
+    are checked for guest addresses, and the guest stack is not copied.
+    Objective-C methods whose type encoding needs no marshalling do the same.
+  - Each thread's CPU (and its 8 MiB guest stack) for native threads that
+    call into guest code is freed when the thread exits.
   - Variadic functions: Apple arm64 passes all variable arguments on the
     stack. The printf, scanf and err families (narrow and wide), NSLog,
     `-stringWithFormat:` and friends, nil-terminated `arrayWithObjects:`-style
@@ -133,6 +186,12 @@ redirected there.
   native runtime. `objc_msgSend` to a guest method runs it directly in the
   interpreter, and messages to native methods are marshalled from the method's
   type encoding. `+load` runs, and ARC's `.cxx_destruct` works.
+  - Classes are read in place (`objc_readClassPair`), as Swift classes are,
+    so a class object keeps its guest address: clang addresses a class
+    defined in the same image directly (`_OBJC_CLASS_$_X`, no classref), and
+    that pointer must be the runtime's class. A class whose name the native
+    runtime already has is copied and merged into the native one instead
+    (`A64RUN_OBJC_COPY_CLASSES=1` copies every class, the old behaviour).
 - **Exceptions** (`src/exc.m`): Objective-C and C++ exceptions unwind arm64
   frames with the guest libunwind, using a built-in `__objc_personality_v0`.
   Native exceptions (for example `NSRangeException` from Foundation) are
@@ -158,6 +217,118 @@ redirected there.
   registered with the native runtime. `CommandLine.arguments` and
   `ProcessInfo.arguments` are the guest's.
 
+- The guest sees an Apple silicon machine: 16 KB pages (`getpagesize`,
+  `sysconf(_SC_PAGESIZE)`, `vm_page_size`; anonymous `mmap` and
+  `vm_allocate` memory comes 16 KB-aligned in whole pages), the arm64
+  `hw.optional.*` feature keys for what the emulator implements (LSE, CRC32,
+  AES, SHA1/2/3, dot product, FP16, ...; `sysctlbyname`), and the 16-bit
+  `SSLCipherSuite` of arm64 SecureTransport. `hw.machine` (`sysctl`,
+  `sysctlbyname`) and `uname()` say `arm64`, and `hw.pagesize`,
+  `hw.pagesize32`, `vm.pagesize` and `CTL_HW`/`HW_PAGESIZE` say 16384; the
+  processor count, memory size and brand string are the host's. The generic
+  timer (`CNTVCT_EL0`, `CNTPCT_EL0`) reads `mach_absolute_time()` and
+  `CNTFRQ_EL0` is its rate (1 GHz on Intel Macs, as `hw.tbfrequency` says), so
+  guest and native time stamps agree. A `.app`'s
+  main bundle (`NSBundle.mainBundle`, `CFBundleGetMainBundle`) is the app,
+  not a64run's directory: a64run starts itself once more with
+  `CFProcessPath` set, which CoreFoundation reads while it initializes, and
+  removes it before the guest's environment is built
+  (`A64RUN_NO_BUNDLE_PATH=1` turns this off). File and shared-memory
+  mappings are made at exactly their length inside a 16 KB-aligned range (a
+  POSIX shared memory object cannot be mapped past its size).
+- Compatibility guards: `CFStringGetCStringPtr`, `CFStringGetCString`,
+  `CFStringGetCharactersPtr` and `CFStringGetLength` given something other
+  than a CFString return no string (NULL, false with an empty buffer, NULL, 0)
+  instead of reading it as one: IORegistry properties such as a PCI device's
+  `model` are strings on Apple silicon but data on Intel Macs. A
+  `pthread_cond_wait`/`pthread_cond_timedwait` that begins within 50 ms after
+  a `pthread_cond_broadcast`/`signal` on the same condition variable, one the
+  thread has not yet returned for, returns at once (a spurious wakeup, which
+  POSIX allows): code that publishes "ready" and then waits once without a
+  predicate loses that race natively only in a window of a few instructions,
+  but under emulation the window is long enough to lose it often. Guest code remapped with
+  `vm_remap` (.NET NativeAOT thunk pools) runs as guest code at its new
+  address. While the JIT holds its lock, asynchronous signals wait, so a guest
+  handler that blocks (a GC suspension) cannot deadlock a translating thread.
+
+## Native host libraries
+
+Games and apps often ship their own copies of common libraries (SDL, OpenAL,
+Opus, Vorbis, libsodium). Run as arm64 code those are the slow part, and an
+x86_64 build of the same library version has the same C ABI. So when a guest
+image imports, or `dlopen`s, one of the mapped libraries, a64run loads an
+x86_64 build from `~/.a64run/hostlibs/lib` (or `$A64RUN_HOSTLIBS_DIR/lib`)
+instead of the arm64 copy, and calls it through the bridge like any native
+library (`src/hostlibs.c`).
+
+A library is mapped only if every check passes, otherwise the arm64 copy runs
+as before:
+
+- the version rule of its entry: `sdl3` (the host's SDL minor version must be at
+  least the guest's; from `LC_ID_DYLIB`), `soname` (the number after the first
+  `.` of the install name must match, e.g. `libsodium.26`), or `none`;
+- every symbol the guest copy exports exists in the host build (or has an
+  alias, e.g. Opus' `opus_encoder_ctl_nv` wrappers go to `opus_encoder_ctl`);
+- the host file is x86_64. `"self"` as a host means the x86_64 slice of the
+  guest's own universal file.
+
+Built in: SDL3 (`libSDL3.dylib`, `libSDL3.0.dylib`), OpenAL Soft, Opus, Ogg,
+Vorbis, VorbisFile, VorbisEnc and libsodium (its own x86_64 slice first, then
+`libsodium.26.dylib`). `~/.a64run/hostlibs/map.json` overrides or extends it:
+
+```json
+{
+  "enabled": true,
+  "libs": {
+    "libSDL3.dylib": "libSDL3.0.dylib",
+    "libfoo.dylib": {"host": ["self", "libfoo.2.dylib"], "version": "soname",
+                     "check_exports": true},
+    "libopenal.dylib": false
+  },
+  "aliases": {"foo_old_name": "foo_new_name"}
+}
+```
+
+A value is `false` (never map), `true` (the built-in entry), a host file name,
+a list of candidates, or an object with `host`, `names` (other guest names for
+the same entry), `version`, `check_exports` and `enabled`.
+`A64RUN_HOSTLIBS=0` turns the mapping off; `A64RUN_HOSTLIBS=verbose` (or
+`A64RUN_LOG=1`) prints each decision.
+
+Calls into a mapped library use generated signatures, so they are right for
+floats, structs by value, variadic functions and callbacks:
+`tools/gen-hostlib-sigs.py` runs clang's JSON AST over the libraries' headers
+and writes `src/hostsigs.inc` (committed; regenerate it after changing the
+headers or the list). A callback parameter is encoded `^?<signature>`, so a
+guest function passed there gets a stub with the right convention. `printf`-
+and `scanf`-style functions (`SDL_Log`, `SDL_SetError`, `SDL_snprintf`,
+`SDL_vsscanf`, ...) are formatted by a64run from the guest's arguments, and
+`*GetProcAddress` results (`SDL_GL_GetProcAddress`, `alGetProcAddress`,
+`alcGetProcAddress`, Vulkan) get the signature of the function asked for.
+
+Guest `dlopen` goes through a64run as well: a path (or `@rpath`/`@loader_path`
+name, or a leaf name found in `DYLD_LIBRARY_PATH`, the current directory or
+`DYLD_FALLBACK_LIBRARY_PATH`) that is an arm64 file is loaded as a guest image
+(after the host-library check), anything else natively. `dlsym` on a guest
+image's handle searches its exports and dependencies; `RTLD_LOCAL` guest
+images are left out of `dlsym(RTLD_DEFAULT, ...)`, and `dladdr` names guest
+symbols. A full path to a mapped library's name in another directory is
+loaded from that path, not mapped. `dlclose` on a mapped host library does
+nothing (it stays loaded, as dyld keeps most libraries), and
+`dlopen(..., RTLD_NOLOAD)` finds it after it was opened.
+
+To add a library:
+
+1. build it for x86_64 (same version, or a later ABI-compatible one) and put
+   the dylib in `~/.a64run/hostlibs/lib` and its headers in
+   `~/.a64run/hostlibs/include`;
+2. add it to `LIBS` and `HEADERS` in `tools/gen-hostlib-sigs.py`, run
+   `python3 tools/gen-hostlib-sigs.py`, and check the statistics at the top of
+   `src/hostsigs.inc` (functions without a signature use the generic register
+   mapping, which is right only for integer and pointer arguments);
+3. add an entry to the built-in table in `src/hostlibs.c` (or to `map.json`);
+4. add a test program to `tests/hostlibs/` (see below).
+
 ## Status
 
 | Works | Doesn't yet |
@@ -175,33 +346,40 @@ and image offset, which makes the gap easy to fill.
 
 ## Performance
 
-Best of 5 runs (`tests/perf/run.sh`), Intel Core i7-9750H, with another
-a64run process using about one core. Interpreter numbers are from the same
-session with `A64RUN_NOJIT=1`. Times are seconds.
+Best of 5-7 runs (`tests/perf/run.sh`), Intel Core i7-9750H, load average
+about 3.5 from other work. Interpreter numbers are from the same session with
+`A64RUN_NOJIT=1` (best of 3). Times are seconds.
 
-| benchmark | interpreter | JIT   | speed-up | native |
-|-----------|------------:|------:|---------:|-------:|
-| fib       | 1.113 | 0.085 |  13.1x | 0.021 |
-| hash      | 1.747 | 0.139 |  12.6x | 0.027 |
-| nbody     | 1.573 | 0.137 |  11.5x | 0.023 |
-| sieve     | 1.531 | 0.151 |  10.1x | 0.064 |
-| simdf     | 1.508 | 0.264 |   5.7x | 0.013 |
-| sort      | 1.224 | 0.477 |   2.6x | 0.074 |
-| strings   | 0.769 | 0.506 |   1.5x | 0.100 |
-| threads   | 1.226 | 0.424 |   2.9x | 0.364 |
-| cppmap    | 0.894 | 0.344 |   2.6x | 0.048 |
-| objcmsg   | 0.568 | 0.340 |   1.7x | 0.034 |
-| swiftwork | 0.816 | 0.297 |   2.7x | 0.044 |
+| benchmark | interpreter | JIT   | speed-up | native | JIT vs native |
+|-----------|------------:|------:|---------:|-------:|--------------:|
+| fib       | 1.180 | 0.085 |  13.9x | 0.019 | 4.5x |
+| hash      | 1.761 | 0.050 |  35.2x | 0.029 | 1.7x |
+| nbody     | 1.556 | 0.094 |  16.6x | 0.024 | 3.9x |
+| sieve     | 1.549 | 0.067 |  23.1x | 0.059 | 1.1x |
+| simdf     | 1.514 | 0.040 |  37.9x | 0.013 | 3.1x |
+| sort      | 1.227 | 0.411 |   3.0x | 0.073 | 5.6x |
+| strings   | 0.722 | 0.457 |   1.6x | 0.096 | 4.8x |
+| threads   | 1.236 | 0.370 |   3.3x | 0.323 | 1.1x |
+| cppmap    | 0.852 | 0.293 |   2.9x | 0.048 | 6.1x |
+| objcmsg   | 0.533 | 0.301 |   1.8x | 0.033 | 9.1x |
+| swiftwork | 0.771 | 0.300 |   2.6x | 0.042 | 7.1x |
 
-Guest-code-bound benchmarks (fib, hash, nbody, sieve, simdf) run 6-13x
-faster than in the interpreter. `sort` is bounded by the qsort comparator
-(each native-to-guest call costs about 50 ns); `strings`, `objcmsg`,
-`cppmap` and `swiftwork` spend much of their time crossing into native
-libraries. See `tests/perf/BASELINE.md` for details.
+The default sizes are short (native runs of 13-60 ms), so start-up and
+translation weigh in; with larger inputs (steady state) hash runs at 1.7x
+native, nbody at 1.8x, simdf at 3.3x, sieve at 1.0x and fib at about 5x
+(fib is all calls and returns: each block entry and exit moves the cached
+registers through the CPU struct). `sort` is bounded by the qsort
+comparator (each native-to-guest call costs about 50 ns); `strings`,
+`objcmsg`, `cppmap` and `swiftwork` spend most of their time crossing into
+native libraries. See `tests/perf/BASELINE.md` for details and history.
 
 ## Tests
 
 - `tests/*.c`, `tests/*.cpp`: C and C++ programs, run by `tests/run.sh`.
+  `tests/a64run_compat.c` checks the Apple silicon view (`hw.machine`,
+  `uname`, page size) and the compatibility guards above (CFString accessors
+  on a CFData, a condition-variable wakeup just before the wait).
+  `tests/many_inits.c` has 500 static initializers that must all run, in order.
 - `tests/objc/`: Foundation, Objective-C runtime and two AppKit GUI apps.
   `tests/objc/build.sh` builds each for arm64 and, as a reference, for x86_64.
   `tests/objc/run.sh` runs the arm64 builds under a64run. The GUI apps open a
@@ -234,6 +412,18 @@ libraries. See `tests/perf/BASELINE.md` for details.
   `tests/jitfuzz/check.sh` (part of `make check`, and what `make jitfuzz`
   runs without `JITFUZZ_ARGS`) runs a fixed set of seeds and options, plus the
   `--inject` self-test.
+- `tests/hostlibs/` (part of `make check`; skipped when `~/.a64run/hostlibs`
+  is absent): programs for libsodium, SDL3 (logging with float varargs,
+  `SDL_SetError`, the string formatters, timers, threads, events, hints, IO
+  streams including a custom interface, GUIDs by value), Opus (CTLs, encode and
+  decode), Ogg/Vorbis (encode, page walk, `ov_open_callbacks`, seek) and OpenAL
+  (a loopback device, `alBufferCallbackSOFT`). Each `dlopen`s its libraries by
+  name and is built for arm64 and x86_64; the arm64 build under a64run, calling
+  the native libraries, must print exactly what the native build prints. When
+  the Hytale client is installed (`HL_APP_DIR` to use another app's
+  `Contents/MacOS`), they also run against its bundled arm64 copies, emulated
+  (`A64RUN_HOSTLIBS=0`) and mapped; lines starting with `#` (versions,
+  floating-point hashes) are not compared there.
 - `tests/jit_signals.c`: a fault inside a hot translated loop and a timer
   signal arriving in a tight translated loop must both report the
   interpreter's pc and registers to the guest handler.
@@ -247,7 +437,10 @@ libraries. See `tests/perf/BASELINE.md` for details.
   (`cppexc`), concurrent translation (`transrace`), `fork()` during
   translation (`forkrace`), run-once code and a full code cache (`cold`,
   `A64RUN_JIT_CACHE_KB`), hash-table collisions (`collide`), control flow and
-  atomics (`cflow`, `atomics`), and an unallocated encoding (`unalloc`).
+  atomics (`cflow`, `atomics`), an unallocated encoding (`unalloc`), and the
+  register cache (`regcache`: a fault with dirty cached general and V
+  registers, a signal handler checking registers at random points of a hot
+  loop, longjmp out of a loop, interpreter helpers inside cached blocks).
   `tests/jit/run.sh [name...]` runs some of them; `tests/jit/micro.sh` times
   micro-benchmarks of the JIT's weak spots.
 

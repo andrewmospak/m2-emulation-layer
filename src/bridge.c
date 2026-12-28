@@ -28,6 +28,13 @@
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <fenv.h>
+#include <limits.h>
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
+#define GPAGE 0x4000ull   // the guest's page size (see h_getpagesize)
+static const vm_size_t g_vm_page_size = GPAGE, g_vm_page_mask = GPAGE - 1; static const int g_vm_page_shift = 14;
 
 __thread A64Tls a64_tls;
 uint64_t A64_MAGIC_RET;
@@ -38,7 +45,7 @@ static int guest_fn_takes_sret(uint64_t fn);
 
 // ---------------------------------------------------------------- address -> handler table
 typedef void (*special_fn)(CPU *c);
-typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; int swift; } Special;
+typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; int swift; int fmt; uint64_t target; int plan; } Special;
 #define SPECIAL_CAP 32768
 static Special specials[SPECIAL_CAP];
 static uint8_t *fake_region; static uint64_t fake_next;
@@ -103,6 +110,24 @@ static pthread_key_t nest_key; static pthread_once_t nest_once = PTHREAD_ONCE_IN
 // before this destructor runs).
 static void nest_free(void *p) { NestTab *t = p; for (int i = 0; i < t->cap; i++) free(t->c[i]); free(t); }
 static void nest_init(void) { pthread_key_create(&nest_key, nest_free); }
+// A thread a64run did not start (a native thread calling a guest callback, a signal on a native
+// thread) gets its CPU and guest stack on first use; they are freed when the thread exits. The key's
+// value, not the TLS block (see above), holds the CPU.
+static pthread_key_t tcpu_key; static pthread_once_t tcpu_once = PTHREAD_ONCE_INIT;
+static void tcpu_free(void *p) {
+    if (a64_tls.cpu == p) a64_tls.cpu = NULL;   // a later destructor running guest code makes a new one
+    cpu_free(p);
+}
+static void tcpu_init(void) { pthread_key_create(&tcpu_key, tcpu_free); }
+CPU *a64_thread_cpu(void) {
+    CPU *c = cur_cpu;
+    if (c) return c;
+    pthread_once(&tcpu_once, tcpu_init);
+    c = cpu_new(8 << 20);
+    cur_cpu = c;
+    pthread_setspecific(tcpu_key, c);
+    return c;
+}
 static __attribute__((noinline)) CPU *nest_new(A64Tls *T, int depth) {
     pthread_once(&nest_once, nest_init);
     NestTab *t = T->ntab;
@@ -205,7 +230,7 @@ void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a) {
 uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     GuestArgs a; memset(&a, 0, sizeof a);
     a.i[0] = a0; a.i[1] = a1; a.i[2] = a2; a.i[3] = a3;
-    CPU *c = cur_cpu ? cur_cpu : (cur_cpu = cpu_new(8 << 20));
+    CPU *c = a64_thread_cpu();
     guest_invoke(c, fn, &a);
     return a.ret[0];
 }
@@ -216,7 +241,7 @@ uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 void a64_callback(uint64_t gaddr, uint64_t *frame) {
     A64Tls *T = &a64_tls;
     CPU *c = T->cpu;
-    if (!c) { c = cpu_new(8 << 20); T->cpu = c; }
+    if (!c) c = a64_thread_cpu();
     int k = guest_fn_takes_sret(gaddr);   // the native sret pointer (first int) goes to x8
     int depth;
     CPU *g = level_claim(T, &depth);
@@ -243,19 +268,28 @@ void a64_callback(uint64_t gaddr, uint64_t *frame) {
 static uint8_t *stub_region; static size_t stub_used;
 static pthread_mutex_t stub_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { uint64_t g, h; } StubEnt;
-#define STUB_CAP 16384
+// Every guest code address passed to native code gets a stub (native code may call it), so a
+// large program can need many: the table holds STUB_CAP of them. Once it is full, guest
+// addresses go to native code as they are: calling one still works through the fault path
+// (bridge_fault). (The table must never be overrun: a full table used to reuse an occupied slot
+// and keep writing stubs past the end of their region.)
+#define STUB_CAP_LOG2 18
+#define STUB_CAP (1u << STUB_CAP_LOG2)
+#define STUB_SIZE 32
+#define STUB_REGION ((size_t)STUB_CAP * STUB_SIZE)
 static StubEnt stubs[STUB_CAP];
 
 uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr) {
     pthread_mutex_lock(&stub_lock);
-    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> 50;
+    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> (64 - STUB_CAP_LOG2);
     StubEnt *e = NULL;
-    for (int i = 0; i < STUB_CAP; i++) {
+    for (uint32_t i = 0; i < STUB_CAP; i++) {
         e = &stubs[(h + i) & (STUB_CAP - 1)];
         if (e->g == gaddr || !e->g) break;
     }
     if (e->g != gaddr) {
-        uint8_t *p = stub_region + stub_used; stub_used += 32;
+        if (e->g || stub_used + STUB_SIZE > STUB_REGION) { pthread_mutex_unlock(&stub_lock); return gaddr; }   // full
+        uint8_t *p = stub_region + stub_used; stub_used += STUB_SIZE;
         uint64_t entry = (uint64_t)a64_cb_entry;
         p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gaddr, 8);  // movabs r11, gaddr
         p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &entry, 8); // movabs rax, entry
@@ -276,17 +310,17 @@ extern void a64_fault_entry(void);
 static uint8_t *xstub_region; static size_t xstub_used;
 static StubEnt xstubs[STUB_CAP];
 #define XSTUB_SIZE 24
-#define XSTUB_REGION (2u << 20)
+#define XSTUB_REGION ((size_t)STUB_CAP * XSTUB_SIZE)
 uint64_t bridge_any_stub(uint64_t gaddr) {
     pthread_mutex_lock(&stub_lock);
-    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> 50;
+    uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> (64 - STUB_CAP_LOG2);
     StubEnt *e = NULL;
-    for (int i = 0; i < STUB_CAP; i++) {
+    for (uint32_t i = 0; i < STUB_CAP; i++) {
         e = &xstubs[(h + i) & (STUB_CAP - 1)];
         if (e->g == gaddr || !e->g) break;
     }
     if (e->g != gaddr) {
-        if (xstub_used + XSTUB_SIZE > XSTUB_REGION) { pthread_mutex_unlock(&stub_lock); return gaddr; } // full: the fault path still works
+        if (e->g || xstub_used + XSTUB_SIZE > XSTUB_REGION) { pthread_mutex_unlock(&stub_lock); return gaddr; } // full: the fault path still works
         uint8_t *p = xstub_region + xstub_used; xstub_used += XSTUB_SIZE;
         uint64_t entry = (uint64_t)a64_fault_entry;
         p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gaddr, 8);        // movabs r11, gaddr
@@ -317,8 +351,9 @@ static uint64_t blk_isa[3];
 static void make_writable(void *p, size_t n) {
     uint64_t pg = (uint64_t)p & ~0x3fffull; mprotect((void *)pg, ((uint64_t)p + n - pg + 0x3fff) & ~0x3fffull, PROT_READ | PROT_WRITE);
 }
-static int maybe_block(uint64_t v) {
-    CPU *c = cur_cpu;
+static int maybe_block_c(CPU *c, uint64_t v);
+static int maybe_block(uint64_t v) { return maybe_block_c(cur_cpu, v); }
+static int maybe_block_c(CPU *c, uint64_t v) {
     int on_stack = c && v >= c->stack_lo && v <= c->stack_hi - 32;
     if (!on_stack && !image_for_addr(v)) return 0;
     if (v & 7) return 0;
@@ -552,6 +587,32 @@ static int host_fn_is_swift(uint64_t fn) {
 
 #define HOST_STACK_WORDS 48   // guest stack words passed on to unsignatured native calls
 
+// A64RUN_LOG=3: show the arguments that are readable, printable C strings.
+static void log_str_args(CPU *c) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t v = c->x[i];
+        if (v < 0x10000 || v >> 48) continue;
+        char raw[160]; size_t got = 0;
+        while (got < sizeof raw - 1) {     // copy page by page; stop at an unreadable page
+            uint64_t a = v + got, pg_end = (a | 4095) + 1;
+            vm_size_t want = (vm_size_t)(pg_end - a), outn = 0;
+            if (want > sizeof raw - 1 - got) want = sizeof raw - 1 - got;
+            if (vm_read_overwrite(mach_task_self(), a, want, (vm_address_t)(raw + got), &outn) != KERN_SUCCESS || !outn) break;
+            got += outn;
+            if (memchr(raw, 0, got)) break;
+        }
+        int n = 0;
+        for (; n < (int)got; n++) {
+            unsigned char ch = (unsigned char)raw[n];
+            if (!ch) break;
+            if (ch < 0x20 && ch != '\t' && ch != '\n') { n = -1; break; }
+        }
+        if (n < 2) continue;
+        raw[n] = 0;
+        fprintf(stderr, "[a64run]    x%d=\"%s\"%s\n", i, raw, n == (int)sizeof raw - 1 ? "..." : "");
+    }
+}
+
 static int bridge_host_call_inner(CPU *c, uint64_t fn);
 int bridge_host_call(CPU *c, uint64_t fn) {
     a64_fp_sync(c);
@@ -563,6 +624,27 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     uint64_t g = guest_for_any_stub(fn);
     if (g) { c->pc = g; return 1; }      // our own stub around guest code: run it directly
     Special *s = special_slot(fn, 0);
+    if (s && s->plan && !s->fn && !s->sig && !g_log_calls) {
+        // A plain C function (abi_simple_plan): its argument registers only, pointers converted.
+        HostCtx ctx;
+        unsigned mask = (unsigned)s->plan >> 4;
+        for (int i = 0; i < 6; i++) {
+            uint64_t v = c->x[i];
+            if ((mask >> i & 1) && maybe_guest_ptr(c, v)) {
+                if (v >= c->stack_lo && v <= c->stack_hi) maybe_block_c(c, v);
+                else v = conv_arg(v);
+            }
+            ctx.i[i] = v;
+        }
+        for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
+        ctx.nstk = 0;
+        a64_hostcall_safe((void *)fn, &ctx);
+        c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
+        { uint64_t g0 = guest_for_any_stub(ctx.rax); if (g0) c->x[0] = g0; }   // a guest function handed back
+        memset(&c->vr[0], 0, 16); c->vr[0].d[0] = ctx.xmm0;
+        memset(&c->vr[1], 0, 16); c->vr[1].d[0] = ctx.xmm1;
+        return 0;
+    }
     if (s && s->fn) { c->pc = fn; s->fn(c); return c->pc != fn; }
     if (s && s->sig) {
         if (g_log_calls) fprintf(stderr, "[a64run] -> %s (marshalled)\n", s->name ? s->name : "?");
@@ -573,6 +655,7 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
         if (g_log_calls > 1) fprintf(stderr, "[a64run]    before: x0=%llx x19=%llx x20=%llx\n", (unsigned long long)c->x[0], (unsigned long long)c->x[19], (unsigned long long)c->x[20]);
         Dl_info di; if (dladdr((void *)fn, &di) && di.dli_sname) fprintf(stderr, "[a64run] -> %s\n", di.dli_sname);
         else fprintf(stderr, "[a64run] -> %p\n", (void *)fn);
+        if (g_log_calls > 2) log_str_args(c);
     }
     HostCtx ctx;
     uint64_t ints[9]; int ni = 0;
@@ -586,9 +669,10 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     for (int i = 0; i < 8; i++) {
         uint64_t v = c->x[i];
         if (maybe_guest_ptr(c, v)) {
-            if (!swift) v = conv_arg(v);
+            if (v >= c->stack_lo && v <= c->stack_hi) maybe_block_c(c, v);   // the guest stack holds no code
+            else if (!swift) v = conv_arg(v);
             else if (is_guest_text(v)) v = bridge_any_stub(v);
-            else maybe_block(v);
+            else maybe_block_c(c, v);
         }
         ints[ni++] = v;
     }
@@ -610,6 +694,7 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     a64_hostcall_swift_safe((void *)fn, &ctx);
     if (g_log_calls > 1) fprintf(stderr, "[a64run]    (x0=%llx x1=%llx) = %llx  lr=%llx sp=%llx\n", (unsigned long long)ctx.i[0], (unsigned long long)ctx.i[1], (unsigned long long)ctx.rax, (unsigned long long)c->x[30], (unsigned long long)c->sp);
     c->x[0] = ctx.rax; c->x[1] = ctx.rdx; c->x[2] = ctx.rcx; c->x[3] = ctx.r8;
+    { uint64_t g0 = guest_for_any_stub(ctx.rax); if (g0) c->x[0] = g0; }   // a guest function handed back
     c->x[21] = ctx.r12_out;
     if (s && s->ret_this) c->x[0] = this_ptr; // arm64 C++ ctors/dtors return this
     memset(&c->vr[0], 0, 16); c->vr[0].d[0] = ctx.xmm0;
@@ -712,8 +797,7 @@ static int guest_fn_conv(uint64_t g) {
 
 typedef struct { uint64_t i[6], f[8], rax, r12, r13, r14, pop; } FaultFrame;
 void a64_callback_any(uint64_t g, FaultFrame *fr, const uint64_t *stk) {
-    CPU *c = cur_cpu;
-    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    CPU *c = a64_thread_cpu();
     GuestArgs a; memset(&a, 0, sizeof a);
     int conv = guest_fn_conv(g), swift = conv != CONV_C;
     // Stack arguments: the callee's argument count is unknown, so pass on a generous
@@ -760,7 +844,7 @@ int bridge_fault(int sig, void *info_, void *uc_) {
         return 1;
     }
     // a guest load/store in translated code faulted: c->pc as the interpreter would have it
-    jit_fix_pc(rip, uc->uc_mcontext->__ss.__rbx, 1);
+    jit_fix_pc(uc, 1);
     return guest_fault_handler(sig, info_, uc_);
 }
 
@@ -1156,22 +1240,35 @@ static void h_vswprintf(CPU *c)  { wide_printf_call(c, 3, 2, 1); }
 static void h_nop(CPU *c) { (void)c; } // ___chkstk_darwin: stack probe, nothing to do
 
 // thread-local variables: descriptor = { thunk, key, offset }
-static pthread_key_t tlv_keys[64]; static int tlv_key_made[64];
+// A thread's block for an image is freed by a _tlv_atexit handler registered when the block is made,
+// as dyld does for native thread-locals: handlers run last-in first-out, so the destructors of
+// thread_local objects (registered by __cxa_thread_atexit after the block exists) run before it is
+// freed, also when a pthread key destructor touches a thread_local again after teardown began.
+static pthread_key_t tlv_keys[A64_MAX_IMAGES]; static int tlv_key_made[A64_MAX_IMAGES];
 static pthread_mutex_t tlv_lock = PTHREAD_MUTEX_INITIALIZER;
+extern void _tlv_atexit(void (*fn)(void *), void *arg);
+typedef struct { int idx; int pad[3]; } TlvHdr;   // 16 bytes before the block's data
+static void tlv_block_free(void *p) {
+    TlvHdr *h = p;
+    if (pthread_getspecific(tlv_keys[h->idx]) == p) pthread_setspecific(tlv_keys[h->idx], NULL);
+    free(p);
+}
 static void h_tlv_bootstrap(CPU *c) {
     uint64_t *desc = (uint64_t *)c->x[0];
     Image *im = image_for_addr((uint64_t)desc);
     int idx = 0; for (int i = 0; i < g_nimages; i++) if (g_images[i] == im) idx = i;
     pthread_mutex_lock(&tlv_lock);
-    if (!tlv_key_made[idx]) { pthread_key_create(&tlv_keys[idx], free); tlv_key_made[idx] = 1; }
+    if (!tlv_key_made[idx]) { pthread_key_create(&tlv_keys[idx], NULL); tlv_key_made[idx] = 1; }
     pthread_mutex_unlock(&tlv_lock);
-    uint8_t *blk = pthread_getspecific(tlv_keys[idx]);
-    if (!blk && im) {
-        blk = calloc(1, im->tlv_total_len + 16);
-        if (im->tlv_init_len) memcpy(blk, (void *)im->tlv_init, im->tlv_init_len);
-        pthread_setspecific(tlv_keys[idx], blk);
+    TlvHdr *h = pthread_getspecific(tlv_keys[idx]);
+    if (!h && im) {
+        h = calloc(1, sizeof *h + im->tlv_total_len + 16);
+        h->idx = idx;
+        if (im->tlv_init_len) memcpy(h + 1, (void *)im->tlv_init, im->tlv_init_len);
+        pthread_setspecific(tlv_keys[idx], h);
+        _tlv_atexit(tlv_block_free, h);
     }
-    c->x[0] = (uint64_t)blk + desc[2];
+    c->x[0] = (uint64_t)(h + 1) + desc[2];
 }
 
 static void h_NSGetExecutablePath(CPU *c) {
@@ -1196,6 +1293,8 @@ static void h_dladdr(CPU *c) {
     if (!im) { c->x[0] = (uint64_t)dladdr((void *)c->x[0], (Dl_info *)c->x[1]); return; }
     Dl_info *di = (Dl_info *)c->x[1];
     di->dli_fname = im->path; di->dli_fbase = (void *)im->header; di->dli_sname = NULL; di->dli_saddr = NULL;
+    uint64_t start = 0; const char *nm = guest_symbol_at(c->x[0], &start);   // nearest symbol, as dyld does
+    if (nm && start && image_for_addr(start) == im) { di->dli_sname = nm[0] == '_' ? nm + 1 : nm; di->dli_saddr = (void *)start; }
     c->x[0] = 1;
 }
 
@@ -1234,8 +1333,7 @@ static __thread int g_on_altstack;
 static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     int saved_errno = errno;
     uint64_t gh = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
-    CPU *c = cur_cpu;
-    if (!c) { c = cpu_new(8 << 20); cur_cpu = c; }
+    CPU *c = a64_thread_cpu();
     if (!gh) { errno = saved_errno; return; }
     ucontext_t *huc = (ucontext_t *)uc_;
     // Interrupted translated code: c->pc becomes the guest pc of that instruction, for the context
@@ -1243,7 +1341,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     // next pc (a block exit on its way to the dispatcher), and that must not be lost.
     uint64_t pc_saved = c->pc;
     if (huc && huc->uc_mcontext)
-        jit_fix_pc(huc->uc_mcontext->__ss.__rip, huc->uc_mcontext->__ss.__rbx,
+        jit_fix_pc(huc,
                    sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP);
     struct { ucontext_t uc; A64Mcontext mc; } f;
     memset(&f, 0, sizeof f);
@@ -1303,6 +1401,23 @@ static struct sigaction g_fault_act[2];   // SIGSEGV, SIGBUS as the guest set th
 static int fault_idx(int sig) { return sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : -1; }
 static int guest_fault_handler(int sig, void *info, void *uc) {
     if (fault_idx(sig) < 0 || !g_sig_guest[sig]) return 0;
+    if (g_log_calls) {   // the guest's handler takes the fault over (and may end the process its own way)
+        const siginfo_t *si = info; const ucontext_t *u = uc; CPU *c = cur_cpu;
+        Dl_info hd; uint64_t rip = u && u->uc_mcontext ? u->uc_mcontext->__ss.__rip : 0;
+        fprintf(stderr, "a64run: signal %d (fault address %p) goes to the guest's handler: native rip=0x%llx%s%s, guest pc=0x%llx lr=0x%llx\n",
+                sig, si ? si->si_addr : NULL, (unsigned long long)rip,
+                rip && dladdr((void *)rip, &hd) && hd.dli_sname ? " in " : "", rip && dladdr((void *)rip, &hd) && hd.dli_sname ? hd.dli_sname : "",
+                (unsigned long long)(c ? c->pc : 0), (unsigned long long)(c ? c->x[30] : 0));
+        if (rip && dladdr((void *)rip, &hd) && hd.dli_sname) fprintf(stderr, "  native %s+0x%llx in %s\n", hd.dli_sname, (unsigned long long)(rip - (uint64_t)hd.dli_saddr), hd.dli_fname);
+        Image *li = c ? image_for_addr(c->x[30]) : NULL;
+        if (li) fprintf(stderr, "  lr is %s+0x%llx\n", li->path, (unsigned long long)(c->x[30] - li->header));
+        if (c) { uint64_t fp = c->x[29];   // the guest's frame chain
+            for (int k = 0; k < 16 && fp >= c->stack_lo && fp + 16 <= c->stack_hi && !(fp & 7); k++) {
+                uint64_t ra = ((uint64_t *)fp)[1]; Image *ri = image_for_addr(ra);
+                fprintf(stderr, "  #%d %s+0x%llx\n", k, ri ? ri->path : "?", (unsigned long long)(ri ? ra - ri->header : ra));
+                fp = ((uint64_t *)fp)[0]; } }
+        if (c) fprintf(stderr, "  x0=%llx x1=%llx x2=%llx sp=%llx stack=%llx-%llx\n", (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->sp, (unsigned long long)c->stack_lo, (unsigned long long)c->stack_hi);
+    }
     sig_dispatch(sig, info, uc);
     return 1;
 }
@@ -1492,6 +1607,16 @@ static void h_pthread_cancel(CPU *c) {
 
 // ---------------------------------------------------------------- symbol resolution
 static void h_dlsym(CPU *c);
+static void h_dlopen(CPU *c);
+static void h_dlclose(CPU *c);
+static void h_sysctlbyname(CPU *c); static void h_sysctl(CPU *c); static void h_uname(CPU *c);
+static void h_cond_wake(CPU *c); static void h_cond_signal(CPU *c); static void h_cond_wait(CPU *c); static void h_cond_timedwait(CPU *c); static void h_cond_destroy(CPU *c);
+static void h_vm_remap(CPU *c);
+static void h_mmap(CPU *c); static void h_getpagesize(CPU *c); static void h_sysconf(CPU *c); static void h_vm_allocate(CPU *c);
+static void h_SSLGetNegotiatedCipher(CPU *c); static void h_SSLGetSupportedCiphers(CPU *c);
+static void h_SSLGetEnabledCiphers(CPU *c); static void h_SSLSetEnabledCiphers(CPU *c);
+static void h_CFStringGetCStringPtr(CPU *c); static void h_CFStringGetCString(CPU *c);
+static void h_CFStringGetCharactersPtr(CPU *c); static void h_CFStringGetLength(CPU *c);
 static struct { const char *name; special_fn fn; } special_names[] = {
     {"printf", h_printf}, {"vprintf", h_vprintf}, {"fprintf", h_fprintf}, {"vfprintf", h_vfprintf},
     {"dprintf", h_dprintf}, {"vdprintf", h_vdprintf}, {"sprintf", h_sprintf}, {"vsprintf", h_vsprintf},
@@ -1516,7 +1641,14 @@ static struct { const char *name; special_fn fn; } special_names[] = {
     {"longjmp", h_longjmp}, {"_longjmp", h__longjmp}, {"siglongjmp", h_longjmp},
     {"__chkstk_darwin", h_nop}, {"_tlv_bootstrap", h_tlv_bootstrap},
     {"_NSGetExecutablePath", h_NSGetExecutablePath}, {"sigaction", h_sigaction}, {"sigaltstack", h_sigaltstack},
-    {"signal", h_signal}, {"bsd_signal", h_signal}, {"dlsym", h_dlsym},
+    {"signal", h_signal}, {"bsd_signal", h_signal}, {"dlsym", h_dlsym}, {"dlopen", h_dlopen}, {"dlclose", h_dlclose}, {"sysctlbyname", h_sysctlbyname}, {"sysctl", h_sysctl}, {"uname", h_uname},
+    {"pthread_cond_broadcast", h_cond_wake}, {"pthread_cond_signal", h_cond_signal}, {"pthread_cond_wait", h_cond_wait},
+    {"pthread_cond_timedwait", h_cond_timedwait}, {"pthread_cond_destroy", h_cond_destroy}, {"vm_remap", h_vm_remap},
+    {"mmap", h_mmap}, {"getpagesize", h_getpagesize}, {"sysconf", h_sysconf}, {"vm_allocate", h_vm_allocate}, {"mach_vm_allocate", h_vm_allocate}, {"mach_vm_remap", h_vm_remap},
+    {"SSLGetNegotiatedCipher", h_SSLGetNegotiatedCipher}, {"SSLGetSupportedCiphers", h_SSLGetSupportedCiphers},
+    {"SSLGetEnabledCiphers", h_SSLGetEnabledCiphers}, {"SSLSetEnabledCiphers", h_SSLSetEnabledCiphers},
+    {"CFStringGetCStringPtr", h_CFStringGetCStringPtr}, {"CFStringGetCString", h_CFStringGetCString},
+    {"CFStringGetCharactersPtr", h_CFStringGetCharactersPtr}, {"CFStringGetLength", h_CFStringGetLength},
     {"nexttoward", h_nexttoward}, {"nexttowardf", h_nexttowardf},
     {"pthread_get_stackaddr_np", h_pthread_get_stackaddr_np}, {"pthread_get_stacksize_np", h_pthread_get_stacksize_np},
     {"fegetround", h_fegetround}, {"fesetround", h_fesetround}, {"fetestexcept", h_fetestexcept},
@@ -1595,6 +1727,87 @@ static const struct CSig *csig_lookup(const char *name) {
     return cs;
 }
 
+// printf- and scanf-like functions of the host libraries (fmt from hostsigs.inc: kind << 8 |
+// format parameter + 1). The guest's arguments are formatted here the Apple arm64 way (every
+// variable argument in an 8-byte stack slot), then the native function gets "%s" and the text,
+// through the signature path (so its other arguments are placed as usual). scanf-likes collect the
+// pointers and call the "..." version natively.
+static void h_hostfmt(CPU *c) {
+    Special *s = special_slot(c->pc, 0);
+    if (!s || !s->sig) return;
+    int kind = s->fmt >> 8, fi = (s->fmt & 0xff) - 1;
+    int reg[32];   // the x register of each parameter (-1: not in one)
+    abi_sig_int_regs(s->sig, reg, 32);
+    if (fi < 0 || fi >= 31 || reg[fi] < 0 || (kind % 2 == 0 && reg[fi + 1] != reg[fi] + 1)) { abi_call_host(c, c->pc, s->sig, s->nfixed); return; }
+    if (kind == 5) { wide_printf_call(c, s->nfixed, fi, 0); return; }   // wchar_t printf "..."
+    const char *fmt = (const char *)c->x[reg[fi]];
+    if (kind == 3 || kind == 4) {   // scanf: the pointers go to the native "..." function
+        uint64_t fn = c->pc;
+        if (kind == 4) {   // SDL_vsscanf -> SDL_sscanf
+            Dl_info di; char nm[256];
+            const char *base = s->name; const char *v = strstr(base, "vs");
+            if (!v || !dladdr((void *)fn, &di)) { abi_call_host(c, fn, s->sig, s->nfixed); return; }
+            snprintf(nm, sizeof nm, "%.*s%s", (int)(v - base), base, v + 1);
+            void *h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+            fn = h ? (uint64_t)dlsym(h, nm) : 0;
+            if (!fn) { abi_call_host(c, c->pc, s->sig, s->nfixed); return; }
+        }
+        do_scanf(c, (void *)fn, fi + 1, kind == 3 ? va_stack(c) : va_ptr(c->x[reg[fi] + 1]));
+        return;
+    }
+    Buf b = {0};
+    VA va = kind == 1 ? va_stack(c) : va_ptr(c->x[reg[fi] + 1]);
+    guest_format(&b, fmt, &va);
+    uint64_t save_sp = c->sp;
+    static const char pct_s[] = "%s";
+    uint64_t slots[8] = { (uint64_t)b.p };   // the one variable argument, as the arm64 caller would have passed it
+    c->x[reg[fi]] = (uint64_t)pct_s;
+    if (kind == 1) c->sp = (uint64_t)slots;   // abi_call_host reads the variable part at sp
+    else c->x[reg[fi] + 1] = (uint64_t)slots; // a guest va_list is a pointer to the slots
+    abi_call_host(c, c->pc, s->sig, s->nfixed);
+    c->sp = save_sp;   // argument registers need no restoring (x0 holds the result)
+    free(b.p);
+}
+
+// Functions returning other functions of their library by name (GL, AL extension and Vulkan
+// entry points): the result is annotated like an import of that name, so the guest's calls
+// through it get the signature it needs. arg: the parameter holding the name (-1: fixed name).
+static struct { const char *name; int arg; const char *fixed; } procaddr_fns[] = {
+    {"SDL_GL_GetProcAddress", 0, NULL}, {"SDL_EGL_GetProcAddress", 0, NULL},
+    {"alGetProcAddress", 0, NULL}, {"alcGetProcAddress", 1, NULL},
+    {"vkGetInstanceProcAddr", 1, NULL}, {"vkGetDeviceProcAddr", 1, NULL},
+    {"SDL_Vulkan_GetVkGetInstanceProcAddr", -1, "vkGetInstanceProcAddr"},
+    {NULL, 0, NULL} };
+static void annotate_host_fn(uint64_t a, const char *name);
+static void h_procaddr(CPU *c) {
+    Special *s = special_slot(c->pc, 0);
+    uint64_t args[8]; for (int i = 0; i < 8; i++) args[i] = c->x[i];
+    uint64_t r = host_call_ints((void *)c->pc, args, 8);
+    const char *nm = NULL;
+    for (int i = 0; procaddr_fns[i].name; i++)
+        if (s && s->name && !strcmp(procaddr_fns[i].name, s->name)) nm = procaddr_fns[i].arg < 0 ? procaddr_fns[i].fixed : (const char *)c->x[procaddr_fns[i].arg];
+    if (r && nm && !image_for_addr(r)) annotate_host_fn(r, nm);
+    c->x[0] = r;
+}
+
+// A name the native library has under another name (hostlib_alias): called with the guest's
+// registers as they are (the wrappers take the same arguments as their target's ctl call).
+static void h_alias(CPU *c) {
+    Special *s = special_slot(c->pc, 0);
+    uint64_t args[8]; for (int i = 0; i < 8; i++) args[i] = c->x[i];
+    c->x[0] = host_call_ints((void *)s->target, args, 8);
+}
+
+// A plain C function (scalars in registers only): calls to it skip the generic path's argument
+// scan and guest stack copy (see bridge_host_call_inner). Not for anything Swift, C++ or special.
+static void set_plan(uint64_t a, Sig *sg, const char *name) {
+    int plan = abi_simple_plan(sg);
+    if (!plan || image_for_addr(a) || host_fn_is_swift(a)) return;
+    Special *s = special_slot(a, 1);
+    if (s->fn || s->sig || s->cxx || s->ret_this || s->swift) return;
+    s->plan = plan; if (!s->name) s->name = name;
+}
+
 // Attach what calling the host function at `a` needs: ctor/dtor `this` return,
 // C++ sret detection, or a marshalling signature from the C signature table.
 static void annotate_host_fn(uint64_t a, const char *name) {
@@ -1602,13 +1815,29 @@ static void annotate_host_fn(uint64_t a, const char *name) {
     if (!strncmp(name, "$s", 2) && !image_for_addr(a)) { Special *s = special_slot(a, 1); s->swift = 1; if (!s->name) s->name = strdup(name); }
     if (is_ctor_dtor(name)) { Special *s = special_slot(a, 1); s->ret_this = 1; if (!s->name) s->name = strdup(name); }
     if (!strncmp(name, "_Z", 2) && !image_for_addr(a)) { Special *s = special_slot(a, 1); s->cxx = 1; if (!s->name) s->name = strdup(name); }
+    for (int i = 0; procaddr_fns[i].name; i++)
+        if (!strcmp(procaddr_fns[i].name, name)) {
+            Special *s = special_slot(a, 1);
+            if (!s->fn) { s->fn = h_procaddr; s->fmt = procaddr_fns[i].arg; if (!s->name) s->name = procaddr_fns[i].name; }
+            return;
+        }
     Special *s0 = special_slot(a, 0);
     if (!s0 || (!s0->fn && !s0->sig)) {
         const struct CSig *cs = csig_lookup(name);
+        if (cs && cs->fmt) {   // printf/scanf-like (hostsigs.inc): formatted the arm64 way
+            Special *s = special_slot(a, 1); s->sig = sig_parse(cs->types); s->nfixed = cs->nfixed; s->fmt = cs->fmt;
+            s->fn = h_hostfmt; if (!s->name) s->name = cs->name;
+            return;
+        }
         if (cs) {
             Sig *sg = sig_parse(cs->types);
             // variadic: arm64 passes the variable part on the stack, x86_64 in registers
-            if (cs->nfixed >= 0 || abi_needs_marshal(sg)) { Special *s = special_slot(a, 1); s->sig = sg; s->nfixed = cs->nfixed; if (!s->name) s->name = cs->name; }
+            // (getters with T ** parameters too: a guest function they hand back is mapped back)
+            if (cs->nfixed >= 0 || abi_needs_marshal(sg) || (strstr(name, "Get") && abi_has_outptr(sg))) { Special *s = special_slot(a, 1); s->sig = sg; s->nfixed = cs->nfixed; if (!s->name) s->name = cs->name; }
+            else set_plan(a, sg, cs->name);
+        } else {
+            const char *ty = csimple_find(name);
+            if (ty) set_plan(a, sig_parse(ty), name);
         }
     }
 }
@@ -1626,6 +1855,10 @@ static uint64_t resolve_host(const char *name, void *h, int search_all) {
     // arm64 fenv_t objects (the host's _FE_DFL_ENV has the x86 layout)
     if (!strcmp(name, "_FE_DFL_ENV")) return (uint64_t)&g_dfl_env;
     if (!strcmp(name, "_FE_DFL_DISABLE_DENORMS_ENV")) return (uint64_t)&g_dfl_nodenorm_env;
+    // the guest's page size (see h_getpagesize)
+    if (!strcmp(name, "vm_page_size") || !strcmp(name, "vm_kernel_page_size")) return (uint64_t)&g_vm_page_size;
+    if (!strcmp(name, "vm_page_mask") || !strcmp(name, "vm_kernel_page_mask")) return (uint64_t)&g_vm_page_mask;
+    if (!strcmp(name, "vm_page_shift") || !strcmp(name, "vm_kernel_page_shift")) return (uint64_t)&g_vm_page_shift;
     // x86_64 keeps the 32-bit-inode stat/dirent ABI under the plain name
     if (!strchr(name, '$')) {
         snprintf(buf, sizeof buf, "%s$INODE64", name);
@@ -1639,6 +1872,22 @@ static uint64_t resolve_host(const char *name, void *h, int search_all) {
     if (dollar && search_all) {
         snprintf(buf, sizeof buf, "%.*s", (int)(dollar - name), name);
         if ((a = (uint64_t)dlsym(RTLD_DEFAULT, buf))) return a;
+    }
+    // a native library used in place of a guest one may have the function under another name
+    const char *to = hostlib_alias(name);
+    if (to && (a = (h ? (uint64_t)dlsym(h, to) : 0) | (!h && search_all ? (uint64_t)dlsym(RTLD_DEFAULT, to) : 0))) {
+        static pthread_mutex_t alias_lock = PTHREAD_MUTEX_INITIALIZER;
+        static struct { const char *name; uint64_t target, fake; } made[64]; static int nmade;
+        pthread_mutex_lock(&alias_lock);
+        uint64_t f = 0;
+        for (int i = 0; i < nmade; i++) if (made[i].target == a && !strcmp(made[i].name, name)) f = made[i].fake;
+        if (!f) {
+            f = fake_addr();
+            Special *s = special_slot(f, 1); s->fn = h_alias; s->target = a; s->name = strdup(name);
+            if (nmade < 64) { made[nmade].name = s->name; made[nmade].target = a; made[nmade].fake = f; nmade++; }
+        }
+        pthread_mutex_unlock(&alias_lock);
+        return f;
     }
     return 0;
 }
@@ -1658,25 +1907,404 @@ uint64_t bridge_resolve(const char *mangled, const char *libpath, int weak) {
 // then the host lookup with the same treatment as an import, so variadic and
 // specially handled functions called through the returned pointer still work.
 // a64run's own exported symbols are not visible to the guest.
+static uint64_t guest_handle_sym(Image *im, const char *m, int depth) {
+    uint64_t a = macho_image_symbol(im, m);
+    if (a || depth > 4) return a;
+    for (int d = 0; d < im->ndylibs && !a; d++) {   // dependencies, in load order
+        if (im->dylib_images[d]) a = guest_handle_sym(im->dylib_images[d], m, depth + 1);
+        else if (im->dylib_handles[d]) {
+            uint64_t r = (uint64_t)dlsym(im->dylib_handles[d], m + 1);
+            if (r) { a = resolve_host(m + 1, im->dylib_handles[d], 0); if (!a) a = r; annotate_host_fn(a, m + 1); }
+        }
+    }
+    return a;
+}
 static void h_dlsym(CPU *c) {
     void *h = (void *)c->x[0]; const char *name = (const char *)c->x[1];
     if (!name) { c->x[0] = (uint64_t)dlsym(h, ""); return; }
+    Image *gim = macho_image_for_handle(h);
+    if (gim) {   // a guest library the guest dlopened
+        char m[1024]; snprintf(m, sizeof m, "_%s", name);
+        c->x[0] = guest_handle_sym(gim, m, 0);
+        return;
+    }
     static void *self_handle;
     if (!self_handle) self_handle = dlopen(NULL, RTLD_NOW | RTLD_NOLOAD);
     // RTLD_NEXT skips the calling image, so it never finds the guest's own exports
     // (an interposer looking up the function it wraps must get the host one).
     int global = h == RTLD_DEFAULT || h == RTLD_SELF || h == RTLD_MAIN_ONLY || h == RTLD_NEXT || (self_handle && h == self_handle);
     char m[1024]; snprintf(m, sizeof m, "_%s", name);
-    if (global && h != RTLD_NEXT) { uint64_t g = guest_symbol(m); if (g) { c->x[0] = g; return; } }
+    if (global && h != RTLD_NEXT) { uint64_t g = guest_symbol_global(m); if (g) { c->x[0] = g; return; } }
     uint64_t raw = (uint64_t)dlsym(h, name);
     if (raw && is_own_code(raw)) raw = 0;
     uint64_t a = 0;
     if (global) a = resolve_host(name, NULL, 1);
-    else if (raw || special_by_name(name)) a = resolve_host(name, h, 0);
+    else if (raw || special_by_name(name) || (hostlib_is_handle(h) && hostlib_alias(name))) a = resolve_host(name, h, 0);
     if (a && is_own_code(a) && special_slot(a, 0) == NULL) a = 0;
     if (!a) a = raw;
     if (a) annotate_host_fn(a, name);
     c->x[0] = a;
+}
+
+// SecureTransport: SSLCipherSuite is 16 bits on arm64 macOS but 32 bits on x86_64, so the
+// functions that store or read cipher suites through a pointer need converting (a native
+// SSLGetNegotiatedCipher would write 4 bytes into the guest's 2-byte variable).
+typedef int32_t (*ssl_get1_fn)(void *, uint32_t *);
+typedef int32_t (*ssl_getn_fn)(void *, uint32_t *, size_t *);
+typedef int32_t (*ssl_setn_fn)(void *, const uint32_t *, size_t);
+static void *ssl_fn(const char *n) { void *f = dlsym(RTLD_DEFAULT, n); if (!f) { void *h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY); f = h ? dlsym(h, n) : NULL; } return f; }
+static void h_SSLGetNegotiatedCipher(CPU *c) {
+    static ssl_get1_fn f; if (!f) f = (ssl_get1_fn)ssl_fn("SSLGetNegotiatedCipher");
+    uint32_t v = 0; int32_t r = f((void *)c->x[0], &v);
+    if (c->x[1]) *(uint16_t *)c->x[1] = (uint16_t)v;
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void ssl_get_list(CPU *c, const char *name) {
+    ssl_getn_fn f = (ssl_getn_fn)ssl_fn(name);
+    size_t *np = (size_t *)c->x[2]; uint16_t *out = (uint16_t *)c->x[1];
+    size_t n = np ? *np : 0;
+    uint32_t *tmp = calloc(n ? n : 1, 4);
+    int32_t r = f((void *)c->x[0], out ? tmp : NULL, np);
+    if (out && np) for (size_t i = 0; i < *np && i < n; i++) out[i] = (uint16_t)tmp[i];
+    free(tmp);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_SSLGetSupportedCiphers(CPU *c) { ssl_get_list(c, "SSLGetSupportedCiphers"); }
+static void h_SSLGetEnabledCiphers(CPU *c) { ssl_get_list(c, "SSLGetEnabledCiphers"); }
+static void h_SSLSetEnabledCiphers(CPU *c) {
+    static ssl_setn_fn f; if (!f) f = (ssl_setn_fn)ssl_fn("SSLSetEnabledCiphers");
+    const uint16_t *in = (const uint16_t *)c->x[1]; size_t n = (size_t)c->x[2];
+    uint32_t *tmp = calloc(n ? n : 1, 4);
+    for (size_t i = 0; in && i < n; i++) tmp[i] = in[i];
+    int32_t r = f((void *)c->x[0], in ? tmp : NULL, n);
+    free(tmp);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+
+// CFString getters handed an object that is not a string. The IORegistry describes the same
+// device differently on Intel Macs, where a64run's guest sees the real hardware: an IOPCIDevice's
+// "model" is CFData there, a property arm64 code (written for Apple silicon, where no such
+// device exists) may read with CFStringGetCStringPtr. CF would read the CFData's fields as a
+// string and return a wild pointer (PassMark PerformanceTest's GPU detection crashed in strlen of
+// one). Here a non-string gives what an empty or unavailable string gives: NULL, false, 0.
+#include <CoreFoundation/CoreFoundation.h>
+static int cf_not_string(uint64_t v) { return v && CFGetTypeID((CFTypeRef)v) != CFStringGetTypeID(); }
+static void cf_log_not_string(const char *fn, uint64_t v) {
+    if (!g_log_calls) return;
+    CFStringRef d = CFCopyTypeIDDescription(CFGetTypeID((CFTypeRef)v)); char b[64] = "?";
+    if (d) { CFStringGetCString(d, b, sizeof b, kCFStringEncodingUTF8); CFRelease(d); }
+    fprintf(stderr, "a64run: %s called with a %s, not a CFString\n", fn, b);
+}
+static void h_CFStringGetCStringPtr(CPU *c) {
+    if (cf_not_string(c->x[0])) { cf_log_not_string("CFStringGetCStringPtr", c->x[0]); c->x[0] = 0; return; }
+    c->x[0] = (uint64_t)CFStringGetCStringPtr((CFStringRef)c->x[0], (CFStringEncoding)c->x[1]);
+}
+static void h_CFStringGetCString(CPU *c) {
+    if (cf_not_string(c->x[0])) {
+        cf_log_not_string("CFStringGetCString", c->x[0]);
+        if (c->x[1] && (CFIndex)c->x[2] > 0) *(char *)c->x[1] = 0;
+        c->x[0] = 0; return;
+    }
+    c->x[0] = (uint64_t)(uint8_t)CFStringGetCString((CFStringRef)c->x[0], (char *)c->x[1], (CFIndex)c->x[2], (CFStringEncoding)c->x[3]);
+}
+static void h_CFStringGetCharactersPtr(CPU *c) {
+    if (cf_not_string(c->x[0])) { cf_log_not_string("CFStringGetCharactersPtr", c->x[0]); c->x[0] = 0; return; }
+    c->x[0] = (uint64_t)CFStringGetCharactersPtr((CFStringRef)c->x[0]);
+}
+static void h_CFStringGetLength(CPU *c) {
+    if (cf_not_string(c->x[0])) { cf_log_not_string("CFStringGetLength", c->x[0]); c->x[0] = 0; return; }
+    c->x[0] = (uint64_t)CFStringGetLength((CFStringRef)c->x[0]);
+}
+
+// Guest page size. Apple's arm64 pages are 16 KB and arm64 code relies on it: allocators find a
+// chunk's header by masking an address with ~(page size - 1), thunk pools put their data one
+// page after their code. The host has 4 KB pages, so the guest is told 16 KB, and anonymous
+// memory it maps comes 16 KB-aligned and in whole 16 KB pages.
+static uint64_t gpage_round(uint64_t n) { return (n + GPAGE - 1) & ~(GPAGE - 1); }
+// Map `len` bytes 16 KB-aligned (anywhere): over-allocate, then give the slack back.
+static void *map_aligned(void *hint, size_t len, int prot, int flags, int fd, off_t off) {
+    size_t big = len + GPAGE;
+    uint8_t *p, *a;
+    if (fd >= 0 && !(flags & MAP_ANON)) {
+        // A file or shared memory object is mapped at exactly its length (a POSIX shared memory
+        // object cannot be mapped past its size: EINVAL), into a reserved, aligned range.
+        p = mmap(hint, big, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (p == MAP_FAILED) return p;
+        a = (uint8_t *)(((uint64_t)p + GPAGE - 1) & ~(GPAGE - 1));
+        void *r = mmap(a, len, prot, flags | MAP_FIXED, fd, off);
+        if (r == MAP_FAILED) { int e = errno; munmap(p, big); errno = e; return r; }
+    } else {
+        p = mmap(hint, big, prot, flags, fd, off);
+        if (p == MAP_FAILED) return p;
+        a = (uint8_t *)(((uint64_t)p + GPAGE - 1) & ~(GPAGE - 1));
+    }
+    if (a > p) munmap(p, a - p);
+    uint8_t *e = a + gpage_round(len), *pe = p + big;
+    if (pe > e) munmap(e, pe - e);
+    return a;
+}
+static void h_mmap(CPU *c) {
+    void *addr = (void *)c->x[0]; size_t len = c->x[1]; int prot = (int)c->x[2], flags = (int)c->x[3], fd = (int)c->x[4];
+    off_t off = (off_t)c->x[5];
+    if (flags & MAP_FIXED) { c->x[0] = (uint64_t)mmap(addr, len, prot, flags, fd, off); return; }
+    if (flags & MAP_ANON) len = gpage_round(len);
+    c->x[0] = (uint64_t)map_aligned(addr, len, prot, flags, fd, off);
+}
+static void h_getpagesize(CPU *c) { c->x[0] = GPAGE; }
+static void h_sysconf(CPU *c) {
+    int name = (int)c->x[0];
+    if (name == _SC_PAGESIZE) { c->x[0] = GPAGE; return; }   // _SC_PAGE_SIZE is the same constant
+    c->x[0] = (uint64_t)sysconf(name);
+}
+// vm_allocate / mach_vm_allocate anywhere: 16 KB-aligned, whole 16 KB pages
+static void h_vm_allocate(CPU *c) {
+    vm_map_t task = (vm_map_t)c->x[0]; mach_vm_address_t *ap = (mach_vm_address_t *)c->x[1];
+    mach_vm_size_t size = gpage_round(c->x[2]); int flags = (int)c->x[3];
+    if (!(flags & VM_FLAGS_ANYWHERE) || task != mach_task_self()) {
+        c->x[0] = (uint64_t)(int64_t)mach_vm_allocate(task, ap, c->x[2], flags); return;
+    }
+    // mach_vm_map takes an alignment mask
+    kern_return_t r = mach_vm_map(task, ap, size, GPAGE - 1, flags, MEMORY_OBJECT_NULL, 0, FALSE,
+                                  VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+
+// vm_remap: a remapped copy of guest code is guest code (see macho_add_code_alias). The
+// arguments past the eighth are on the guest stack, packed by size as Apple's arm64 ABI has it.
+static void h_vm_remap(CPU *c) {
+    typedef kern_return_t (*fn_t)(vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int, vm_map_t,
+                                  mach_vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
+    static fn_t f; if (!f) f = (fn_t)dlsym(RTLD_DEFAULT, "vm_remap");
+    const uint8_t *st = (const uint8_t *)c->sp;
+    vm_prot_t *cur = *(vm_prot_t **)st, *max = *(vm_prot_t **)(st + 8);
+    vm_inherit_t inh = *(const uint32_t *)(st + 16);
+    mach_vm_address_t *addr = (mach_vm_address_t *)c->x[1];
+    mach_vm_address_t src = c->x[6]; mach_vm_size_t size = c->x[2];
+    kern_return_t r = f((vm_map_t)c->x[0], addr, size, c->x[3], (int)c->x[4], (vm_map_t)c->x[5], src,
+                        (boolean_t)c->x[7], cur, max, inh);
+    if (g_log_calls) { Image *si = image_for_addr(src); fprintf(stderr, "a64run: vm_remap(size 0x%llx, flags 0x%x, from 0x%llx = %s+0x%llx) = %d at 0x%llx\n", (unsigned long long)size, (int)c->x[4], (unsigned long long)src, si ? si->path : "?", (unsigned long long)(si ? src - si->header : 0), r, (unsigned long long)(addr ? *addr : 0)); }
+    if (r == KERN_SUCCESS && addr && (vm_map_t)c->x[5] == mach_task_self() && image_for_code(src) && !image_for_code(*addr))
+        macho_add_code_alias(*addr, src, size);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+
+// sysctlbyname: the CPU the guest asks about is the arm64 one a64run emulates. Feature keys
+// (hw.optional.*) report 1 for what the interpreter and JIT implement (LSE atomics, CRC32, AES,
+// PMULL, SHA1/SHA256/SHA3, RDM, dot product, FP16, FHM, FCMA, JSCVT, RCpc 1 and 2, FRINTTS, I8MM,
+// FlagM 1 and 2) and 0 for other arm64 features; the CPU type is arm64. Everything else is the
+// host's answer.
+static const struct { const char *name; int64_t v; } arm_sysctl[] = {
+    {"hw.optional.arm64", 1}, {"hw.optional.floatingpoint", 1}, {"hw.optional.neon", 1}, {"hw.optional.neon_hpfp", 1},
+    {"hw.optional.neon_fp16", 1}, {"hw.optional.AdvSIMD", 1}, {"hw.optional.AdvSIMD_HPFPCvt", 1},
+    {"hw.optional.armv8_crc32", 1}, {"hw.optional.armv8_1_atomics", 1}, {"hw.optional.armv8_2_fhm", 1},
+    {"hw.optional.armv8_2_sha512", 0}, {"hw.optional.armv8_2_sha3", 1}, {"hw.optional.armv8_3_compnum", 1},
+    {"hw.optional.armv8_gpi", 0}, {"hw.optional.ucnormal_mem", 1},
+    {"hw.optional.arm.FEAT_AES", 1}, {"hw.optional.arm.FEAT_PMULL", 1}, {"hw.optional.arm.FEAT_SHA1", 1},
+    {"hw.optional.arm.FEAT_SHA256", 1}, {"hw.optional.arm.FEAT_SHA3", 1}, {"hw.optional.arm.FEAT_SHA512", 0},
+    {"hw.optional.arm.FEAT_CRC32", 1}, {"hw.optional.arm.FEAT_LSE", 1}, {"hw.optional.arm.FEAT_LSE2", 0},
+    {"hw.optional.arm.FEAT_RDM", 1}, {"hw.optional.arm.FEAT_DotProd", 1}, {"hw.optional.arm.FEAT_FP16", 1},
+    {"hw.optional.arm.FEAT_FHM", 1}, {"hw.optional.arm.FEAT_FCMA", 1}, {"hw.optional.arm.FEAT_JSCVT", 1},
+    {"hw.optional.arm.FEAT_LRCPC", 1}, {"hw.optional.arm.FEAT_LRCPC2", 1}, {"hw.optional.arm.FEAT_FRINTTS", 1},
+    {"hw.optional.arm.FEAT_I8MM", 1}, {"hw.optional.arm.FEAT_FlagM", 1}, {"hw.optional.arm.FEAT_FlagM2", 1},
+    {"hw.optional.arm.FEAT_BF16", 0}, {"hw.optional.arm.FEAT_DPB", 0}, {"hw.optional.arm.FEAT_DPB2", 0},
+    {"hw.optional.arm.FEAT_PAuth", 0}, {"hw.optional.arm.FEAT_PAuth2", 0}, {"hw.optional.arm.FEAT_FPAC", 0},
+    {"hw.optional.arm.FEAT_BTI", 0}, {"hw.optional.arm.FEAT_SB", 0}, {"hw.optional.arm.FEAT_SSBS", 0},
+    {"hw.optional.arm.FEAT_SPECRES", 0}, {"hw.optional.arm.FEAT_DIT", 0}, {"hw.optional.arm.FEAT_CSV2", 0},
+    {"hw.optional.arm.FEAT_CSV3", 0}, {"hw.optional.arm.FEAT_ECV", 0}, {"hw.optional.arm.FEAT_AFP", 0},
+    {"hw.optional.arm.FEAT_RPRES", 0}, {"hw.optional.arm.FEAT_WFxT", 0}, {"hw.optional.arm.FEAT_SME", 0},
+    {"hw.optional.arm.FEAT_SME2", 0}, {"hw.optional.arm.FEAT_SVE", 0}, {"hw.optional.arm.FEAT_SVE2", 0},
+    {"hw.optional.arm.FEAT_EBF16", 0}, {"hw.optional.arm.FEAT_CSSC", 0}, {"hw.optional.arm.FEAT_HBC", 0},
+    {"hw.optional.arm.FEAT_LSE128", 0}, {"hw.optional.arm.FEAT_FPACCOMBINE", 0}, {"hw.optional.arm.FEAT_MTE", 0},
+    {"hw.cputype", 0x0100000c}, {"hw.cpusubtype", 0}, {"hw.cpufamily", 0x1b588bb3}, {"hw.cpu64bit_capable", 1},
+    {"sysctl.proc_translated", 0}, {"sysctl.proc_native", 1},
+    {NULL, 0} };
+// Condition variables. A wakeup that lands while a thread is between publishing "I am about to
+// wait" and actually waiting is lost, and a program that waits only once, with no predicate
+// loop (PassMark's CPU tests wait for "start" this way, then give up after 30 s), relies on that
+// window being a few native instructions. Under emulation it is the mutex handoff plus a few
+// bridged calls per thread, long enough for the race to be lost every other run with a dozen
+// threads. POSIX allows a wait to return spuriously at any time, so a wait that begins shortly
+// (COND_RECENT_NS) after a wakeup on the same condition variable, one this thread has not
+// already returned for, returns at once, still holding its mutex. A correct program rechecks
+// its predicate and waits again (once; the next wait is a real one).
+#define COND_SLOTS 1024
+#define COND_RECENT_NS 50000000ull
+static struct { _Atomic uint64_t cond, gen, ns; } g_cond_wakes[COND_SLOTS];
+static __thread uint64_t t_cond_seen, t_cond_seen_gen;
+static unsigned cond_slot(uint64_t cv) { return (unsigned)((cv >> 3) * 0x9E3779B97F4A7C15ull >> 54) & (COND_SLOTS - 1); }
+static void cond_note_wake(uint64_t cv) {
+    if (!cv) return;
+    unsigned k = cond_slot(cv);
+    g_cond_wakes[k].ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_cond_wakes[k].cond = cv;
+    g_cond_wakes[k].gen++;
+}
+static void h_cond_wake(CPU *c) {      // pthread_cond_broadcast
+    cond_note_wake(c->x[0]);
+    c->x[0] = (uint64_t)(int64_t)pthread_cond_broadcast((pthread_cond_t *)c->x[0]);
+}
+static void h_cond_signal(CPU *c) {
+    cond_note_wake(c->x[0]);
+    c->x[0] = (uint64_t)(int64_t)pthread_cond_signal((pthread_cond_t *)c->x[0]);
+}
+// whether a wait on cv should return at once (and note the wakeup as seen); after a real wait
+// returns, cond_seen() marks every wakeup up to now as seen by this thread
+static int cond_recent_wake(uint64_t cv) {
+    unsigned k = cond_slot(cv);
+    uint64_t g = g_cond_wakes[k].gen;
+    if (g_cond_wakes[k].cond != cv || (t_cond_seen == cv && t_cond_seen_gen == g)) return 0;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g_cond_wakes[k].ns > COND_RECENT_NS) return 0;
+    t_cond_seen = cv; t_cond_seen_gen = g;
+    return 1;
+}
+static void cond_seen(uint64_t cv) { unsigned k = cond_slot(cv); t_cond_seen = cv; t_cond_seen_gen = g_cond_wakes[k].gen; }
+static void h_cond_wait(CPU *c) {
+    uint64_t cv = c->x[0];
+    if (cv && cond_recent_wake(cv)) { c->x[0] = 0; return; }
+    int r = pthread_cond_wait((pthread_cond_t *)cv, (pthread_mutex_t *)c->x[1]);
+    if (cv) cond_seen(cv);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_cond_timedwait(CPU *c) {
+    uint64_t cv = c->x[0];
+    if (cv && cond_recent_wake(cv)) { c->x[0] = 0; return; }
+    int r = pthread_cond_timedwait((pthread_cond_t *)cv, (pthread_mutex_t *)c->x[1], (const struct timespec *)c->x[2]);
+    if (cv) cond_seen(cv);
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_cond_destroy(CPU *c) {
+    uint64_t cv = c->x[0];
+    if (cv) { unsigned k = cond_slot(cv); if (g_cond_wakes[k].cond == cv) g_cond_wakes[k].cond = 0; }
+    c->x[0] = (uint64_t)(int64_t)pthread_cond_destroy((pthread_cond_t *)cv);
+}
+
+// String-valued keys that name the machine's architecture, and the page size (64-bit or 32-bit
+// integer, as the host has it) that the guest sees (16 KB, see h_getpagesize).
+static const struct { const char *name; const char *v; } arm_sysctl_str[] = {
+    {"hw.machine", "arm64"}, {NULL, NULL} };
+static int sysctl_reply(void *oldp, size_t *oldlenp, const void *val, size_t n) {
+    if (oldlenp) {
+        if (oldp) {
+            if (*oldlenp < n) { *oldlenp = n; errno = ENOMEM; return -1; }
+            memcpy(oldp, val, n);
+        }
+        *oldlenp = n;
+    }
+    return 0;
+}
+static int sysctl_guest_view(const char *name, void *oldp, size_t *oldlenp, int *handled) {
+    *handled = 1;
+    for (int i = 0; arm_sysctl_str[i].name; i++)
+        if (!strcmp(name, arm_sysctl_str[i].name)) return sysctl_reply(oldp, oldlenp, arm_sysctl_str[i].v, strlen(arm_sysctl_str[i].v) + 1);
+    if (!strcmp(name, "hw.pagesize") || !strcmp(name, "hw.pagesize32") || !strcmp(name, "vm.pagesize")) {
+        // hw.pagesize is a 64-bit quad on macOS; hw.pagesize32 and vm.pagesize are ints. A caller
+        // with a 4-byte buffer gets the int, as the kernel's sysctl does for quads.
+        int64_t q = GPAGE; int32_t w = GPAGE;
+        if (!strcmp(name, "hw.pagesize") && !(oldlenp && oldp && *oldlenp == 4)) return sysctl_reply(oldp, oldlenp, &q, 8);
+        return sysctl_reply(oldp, oldlenp, &w, 4);
+    }
+    *handled = 0;
+    return 0;
+}
+// sysctl(): the CTL_HW names of the keys above
+static void h_sysctl(CPU *c) {
+    int *mib = (int *)c->x[0]; unsigned n = (unsigned)c->x[1];
+    void *oldp = (void *)c->x[2]; size_t *oldlenp = (size_t *)c->x[3];
+    if (mib && n == 2 && mib[0] == CTL_HW && !c->x[4]) {
+        const char *name = mib[1] == HW_MACHINE ? "hw.machine" : mib[1] == HW_PAGESIZE ? "hw.pagesize32" : NULL;
+        if (name) { int handled; c->x[0] = (uint64_t)(int64_t)sysctl_guest_view(name, oldp, oldlenp, &handled); return; }
+    }
+    c->x[0] = (uint64_t)(int64_t)sysctl(mib, n, oldp, oldlenp, (void *)c->x[4], (size_t)c->x[5]);
+}
+// uname(): the machine is arm64 (the release and version strings stay the host's)
+#include <sys/utsname.h>
+static void h_uname(CPU *c) {
+    struct utsname *u = (struct utsname *)c->x[0];
+    int r = uname(u);
+    if (!r && u) snprintf(u->machine, sizeof u->machine, "arm64");
+    c->x[0] = (uint64_t)(int64_t)r;
+}
+static void h_sysctlbyname(CPU *c) {
+    const char *name = (const char *)c->x[0];
+    void *oldp = (void *)c->x[1]; size_t *oldlenp = (size_t *)c->x[2];
+    if (name && !c->x[3]) {
+        int handled; int r = sysctl_guest_view(name, oldp, oldlenp, &handled);
+        if (handled) { c->x[0] = (uint64_t)(int64_t)r; return; }
+    }
+    for (int i = 0; name && arm_sysctl[i].name; i++) {
+        if (strcmp(name, arm_sysctl[i].name)) continue;
+        if (c->x[3]) { errno = EPERM; c->x[0] = (uint64_t)-1; return; }
+        int32_t w = (int32_t)arm_sysctl[i].v;   // all of these are 32-bit integers
+        if (oldlenp) {
+            if (oldp) {
+                if (*oldlenp < 4) { errno = ENOMEM; c->x[0] = (uint64_t)-1; return; }
+                memcpy(oldp, &w, 4);
+            }
+            *oldlenp = 4;
+        }
+        c->x[0] = 0;
+        return;
+    }
+    c->x[0] = (uint64_t)(int64_t)sysctlbyname(name, oldp, oldlenp, (void *)c->x[3], (size_t)c->x[4]);
+}
+
+// dlopen from the guest. An arm64 library becomes a guest image (its handle is the Image), unless
+// hostlibs.c has a native build for it; anything else is the native dlopen. Leaf names are looked
+// up as dyld does: $DYLD_LIBRARY_PATH, the current directory, $DYLD_FALLBACK_LIBRARY_PATH (default
+// ~/lib:/usr/local/lib:/usr/lib); a native library of that name may still be found by dlopen.
+static pthread_mutex_t dlopen_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+static const char *dlopen_guest_file(const char *path, Image *loader, char *out, size_t n) {
+    if (path[0] == '@') return macho_find_guest_file(path, loader, out, n);
+    if (strchr(path, '/')) {
+        if (!strncmp(path, "/System/", 8) || !strncmp(path, "/usr/lib/", 9)) return NULL;
+        if (macho_is_arm64_file(path) && realpath(path, out)) return out;
+        return NULL;
+    }
+    char fb[PATH_MAX + 64]; const char *home = getenv("HOME");
+    snprintf(fb, sizeof fb, "%s/lib:/usr/local/lib", home ? home : "");
+    const char *lists[3] = { getenv("DYLD_LIBRARY_PATH"), ".", getenv("DYLD_FALLBACK_LIBRARY_PATH") ? getenv("DYLD_FALLBACK_LIBRARY_PATH") : fb };
+    for (int k = 0; k < 3; k++) {
+        if (!lists[k]) continue;
+        char *dup = strdup(lists[k]);
+        for (char *d = strtok(dup, ":"); d; d = strtok(NULL, ":")) {
+            char cand[PATH_MAX * 2]; snprintf(cand, sizeof cand, "%s/%s", d, path);
+            if (macho_is_arm64_file(cand) && realpath(cand, out)) { free(dup); return out; }
+        }
+        free(dup);
+    }
+    return NULL;
+}
+static void h_dlopen(CPU *c) {
+    const char *path = (const char *)c->x[0]; int mode = (int)c->x[1];
+    if (!path) { c->x[0] = (uint64_t)dlopen(NULL, mode); return; }
+    Image *loader = image_for_code(c->x[30]);
+    char gp[PATH_MAX];
+    pthread_mutex_lock(&dlopen_lock);
+    const char *g = dlopen_guest_file(path, loader, gp, sizeof gp);
+    void *r = NULL;
+    if (mode & RTLD_NOLOAD) {
+        for (int i = 0; g && i < g_nimages && !r; i++) if (!strcmp(g_images[i]->path, g)) r = g_images[i];
+        if (!r && g) r = hostlib_loaded(g, path);                   // substituted by a native build
+        if (!r) r = dlopen(path, mode);
+    } else if ((g || !strchr(path, '/')) &&                    // a path to nothing stays a failure
+               (r = hostlib_open(g, path, (mode & (RTLD_LAZY | RTLD_NOW)) ? mode : mode | RTLD_LAZY))) {
+    } else if (g) {
+        if (g_log_calls) fprintf(stderr, "a64run: dlopen %s: guest image %s\n", path, g);
+        int before = g_nimages;
+        Image *im = macho_load(g, loader);
+        if (g_nimages > before && (mode & RTLD_LOCAL) && !(mode & RTLD_GLOBAL)) im->local = 1;   // new, opened RTLD_LOCAL
+        else if (mode & RTLD_GLOBAL) im->local = 0;
+        macho_init_late(im, c);
+        r = im;
+    } else r = dlopen(path, mode);
+    pthread_mutex_unlock(&dlopen_lock);
+    c->x[0] = (uint64_t)r;
+}
+static void h_dlclose(CPU *c) {
+    // Guest images stay loaded, and so do the native builds hostlibs.c substitutes: its cache
+    // hands the same handle to every later dlopen, and stubs may point into the library.
+    if (macho_image_for_handle((void *)c->x[0]) || hostlib_is_handle((void *)c->x[0])) { c->x[0] = 0; return; }
+    c->x[0] = (uint64_t)(int64_t)dlclose((void *)c->x[0]);
 }
 
 // ---------------------------------------------------------------- Swift's __VaListBuilder
@@ -1743,7 +2371,7 @@ void bridge_init(void) {
     fake_region = mmap(NULL, 1 << 22, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     fake_next = 16;
     A64_MAGIC_RET = (uint64_t)fake_region;
-    stub_region = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+    stub_region = mmap(NULL, STUB_REGION, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     if (stub_region == MAP_FAILED) { perror("a64run: cannot allocate callback stubs"); exit(127); }
     xstub_region = mmap(NULL, XSTUB_REGION, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
     if (xstub_region == MAP_FAILED) { perror("a64run: cannot allocate callback stubs"); exit(127); }

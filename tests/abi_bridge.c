@@ -427,6 +427,19 @@ static void test_syscalls(void) {
     if (fd >= 0) {
         struct stat st; fstat(fd, &st);
         CHECK((st.st_mode & 0777) == 0640, "shm_open mode %o", st.st_mode & 0777);
+        // a shared memory object maps at exactly its size, which need not be a multiple of
+        // any page size (mapping past the object's size fails with EINVAL)
+        size_t sz = 0x16410;
+        CHECK(ftruncate(fd, sz) == 0, "ftruncate shm: %s", strerror(errno));
+        char *a = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        char *b = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(a != MAP_FAILED && b != MAP_FAILED, "mmap shm of 0x%zx bytes: %s", sz, strerror(errno));
+        if (a != MAP_FAILED && b != MAP_FAILED) {
+            a[0] = 'x'; a[sz - 1] = 'y';
+            CHECK(b[0] == 'x' && b[sz - 1] == 'y' && a != b, "shm mappings do not share memory");
+        }
+        if (a != MAP_FAILED) munmap(a, sz);
+        if (b != MAP_FAILED) munmap(b, sz);
         close(fd); shm_unlink(name);
     }
     fd = open("/dev/null", O_WRONLY | O_APPEND);

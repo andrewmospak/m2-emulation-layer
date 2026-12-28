@@ -214,11 +214,15 @@ static inline __attribute__((always_inline)) void exec_dpimm(CPU *c, uint32_t in
 }
 
 // ---------------------------------------------------------------- system registers
-static uint64_t cntvct(void) {
-    static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
-    unsigned __int128 ns = (unsigned __int128)mach_absolute_time() * tb.numer / tb.denom;
-    return (uint64_t)(ns * 24 / 1000); // 24 MHz like Apple silicon
+// The generic timer counts in mach_absolute_time units, so every time source the guest has agrees:
+// CNTVCT_EL0 = mach_absolute_time() (which the native libraries and their time stamps, such as
+// CoreAudio's host time, also use), and CNTFRQ_EL0 its rate, as mach_timebase_info and
+// hw.tbfrequency report it (1 GHz on Intel Macs; Armv8.6 mandates a 1 GHz counter too).
+static uint64_t cntvct(void) { return mach_absolute_time(); }
+static uint64_t cntfrq(void) {
+    static uint64_t f;
+    if (!f) { mach_timebase_info_data_t tb; mach_timebase_info(&tb); f = tb.numer ? 1000000000ull * tb.denom / tb.numer : 1000000000ull; }
+    return f;
 }
 
 // The host thread's TSD array (x86_64 %gs base). Slot numbers and pthread keys are the same on
@@ -272,7 +276,7 @@ static inline __attribute__((always_inline)) void exec_system(CPU *c, uint32_t i
         case SR(3, 3, 4, 4, 1): if (L) wX(c, Rt, a64_fpsr_get(c)); else a64_fpsr_set(c, (uint32_t)rX(c, Rt)); return;
         case SR(3, 3, 13, 0, 2): slot = &c->tpidr; break;
         case SR(3, 3, 13, 0, 3): (void)val; dummy = host_tsd_base(); slot = &dummy; break; // TPIDRRO_EL0: the real thread TSD
-        case SR(3, 3, 14, 0, 0): dummy = 24000000; slot = &dummy; break;
+        case SR(3, 3, 14, 0, 0): dummy = cntfrq(); slot = &dummy; break;   // CNTFRQ
         case SR(3, 3, 14, 0, 1): case SR(3, 3, 14, 0, 2): // CNTPCT / CNTVCT
         case SR(3, 3, 14, 0, 5): case SR(3, 3, 14, 0, 6): // CNTPCTSS / CNTVCTSS
             dummy = cntvct(); slot = &dummy; break;
@@ -694,6 +698,12 @@ CPU *cpu_new(size_t stack_size) {
     c->sp = (c->stack_hi - 512) & ~15ull; // keep slack above sp for stack-arg peeking
     c->tsd[0] = (uint64_t)c->tsd;
     return c;
+}
+void cpu_free(CPU *c) {
+    if (!c) return;
+    size_t guard = 0x4000;
+    munmap((void *)(c->stack_lo - guard), (size_t)(c->stack_hi - c->stack_lo) + guard);
+    free(c);
 }
 
 int g_nojit;

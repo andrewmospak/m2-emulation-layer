@@ -36,6 +36,8 @@ extern int g_nojit;
 // derived from them. A no-op while there is no translation cache.
 void cpu_code_changed(uint64_t lo, uint64_t hi);
 CPU *cpu_new(size_t stack_size);
+void cpu_free(CPU *c);                 // its stack too
+CPU *a64_thread_cpu(void);             // this thread's CPU, made (and freed at thread exit) on first use
 void a64_exec_one(CPU *c, uint32_t in, uint64_t pc);   // one instruction as the interpreter runs it
 void a64_exec_fp(CPU *c, uint32_t in, uint64_t pc);    // same, FP/SIMD classes only
 void a64_interp_block(CPU *c);                         // interpret up to the next branch
@@ -45,10 +47,11 @@ int a64_decode_bitmasks(int N, int imms, int immr, int immediate, int M, uint64_
 int jit_run(CPU *c);                          // 0 if the JIT cannot run here (the caller interprets)
 extern int g_jit_hot;                         // times a block start is interpreted before it is translated (A64RUN_JIT_HOT)
 void jit_invalidate(uint64_t lo, uint64_t hi);// drop translations of guest code in [lo, hi)
-// A host signal interrupted translated code at host address rip (CPU* in the context's rbx):
-// set that CPU's pc to the guest pc the interpreter would show. fault: the signal is a fault of
-// the instruction itself. Returns the CPU it fixed, or NULL if rip is not in a translated block.
-CPU *jit_fix_pc(uint64_t rip, uint64_t rbx, int fault);
+// A host signal (uc: its ucontext_t) interrupted translated code (CPU* in the context's rbx): set
+// that CPU's pc to the guest pc the interpreter would show, and store the guest registers the
+// block keeps in host registers. fault: the signal is a fault of the instruction itself. Returns
+// the CPU it fixed, or NULL if the context's rip is not in a translated block.
+CPU *jit_fix_pc(void *uc, int fault);
 
 void a64_fatal_insn(CPU *c, uint32_t insn, uint64_t pc, const char *what);
 
@@ -91,8 +94,11 @@ Sig *sig_parse(const char *types);          // Objective-C type encoding (offset
 void abi_call_host(CPU *c, uint64_t fn, const Sig *sig, int nfixed);  // nfixed: -1 if not variadic
 uint64_t abi_host_stub(uint64_t guest_fn, const Sig *sig);           // native-callable wrapper
 int abi_needs_marshal(const Sig *sig);      // false if generic register mapping is exact
+int abi_has_outptr(const Sig *sig);         // has a T ** parameter
+int abi_simple_plan(const Sig *sig);        // scalars in registers only: see abi.c (0: no)
+const char *csimple_find(const char *name);  // csimple.inc types of a plain C function
 void abi_init(void);
-extern const struct CSig { const char *name, *types; int nfixed; } g_csigs[];
+extern const struct CSig { const char *name, *types; int nfixed; int fmt; } g_csigs[];  // fmt: hostsigs.inc printf/scanf kinds
 extern const int g_ncsigs;
 
 // Per-thread bridge state, in one TLS block (on macOS every __thread variable costs a call to
@@ -107,11 +113,13 @@ uint64_t bridge_prepare_arg(CPU *c, uint64_t v);   // the same for an argument o
 const struct CSig *csig_find(const char *name);
 void objc_bridge_register(void (*reg)(const char *name, void (*fn)(CPU *)));
 int abi_sig_ret_in_memory(const Sig *s);
+void abi_sig_int_regs(const Sig *s, int *reg, int n);   // x register of each parameter, -1 if none
 void a64_fp_sync(CPU *c);                     // apply guest FPCR rounding/FZ to the host MXCSR
 uint32_t a64_fpsr_get(CPU *c);                // FPSR with the pending host exception flags folded in
 void a64_fpsr_set(CPU *c, uint32_t v);        // set FPSR, dropping the pending host flags
 uint32_t a64_fpsr_at(CPU *c, uint32_t mxcsr, uint32_t x87sw); // FPSR from a host signal context's FP state
 uint64_t guest_symbol(const char *mangled);   // export of any loaded guest image ("_foo")
+uint64_t guest_symbol_global(const char *mangled);   // the same, skipping images dlopened RTLD_LOCAL
 void a64_hostcall_safe(void *fn, HostCtx *ctx); // a64_hostcall that catches native ObjC/C++ exceptions
 int exc_take_pending(CPU *c);                  // start unwinding a caught native exception in the guest
 void exc_register(void (*reg)(const char *name, void (*fn)(CPU *)));
@@ -137,7 +145,8 @@ typedef struct Image {
     uint64_t slide, header;       // header = runtime address of mach header
     uint64_t entry;               // absolute entry point (0 if none)
     Range code[32]; int ncode;
-    uint64_t inits[256]; int ninits;
+    struct Image *alias_of;       // a remapped copy of this image's code (macho_add_code_alias)
+    uint64_t *inits; int ninits, cinits;   // initializers, in order (a large C++ library has hundreds)
     uint64_t tlv_init, tlv_init_len, tlv_total_len;
     void *dylib_handles[256]; char *dylib_names[256]; struct Image *dylib_images[256]; int ndylibs;
     uint64_t text_lo, text_hi;
@@ -147,18 +156,35 @@ typedef struct Image {
     uint64_t eh_frame, eh_frame_len, unwind_info, unwind_info_len;
     int is_dylib, inited;
     int is_swift;                 // has __swift5_* sections
+    int local;                    // dlopened RTLD_LOCAL (and never RTLD_GLOBAL): hidden from RTLD_DEFAULT
     uint64_t *sym_addr; const char **sym_name; int nsyms; // defined symbols, sorted by address
     uint64_t *async_fn; int nasync; // targets of the image's async function pointers, sorted
 } Image;
 
-extern Image *g_images[64];
+#define A64_MAX_IMAGES 256
+extern Image *g_images[A64_MAX_IMAGES];
 extern int g_nimages;
 extern uint64_t g_code_lo, g_code_hi;   // fast path: main image __TEXT
 int is_guest_code(uint64_t a);
 struct Image *image_for_code(uint64_t a);
 int is_guest_text(uint64_t a);
 Image *macho_load(const char *path, Image *loader);
+void macho_add_code_alias(uint64_t dst, uint64_t src, uint64_t size);
 void macho_run_initializers(Image *im, CPU *c, int argc, char **argv, char **envp, char **apple, void *progvars);
+// guest dlopen (bridge.c): the arm64 file for a name, images as handles, late initializers
+const char *macho_find_guest_file(const char *name, Image *loader, char *out, size_t n);
+int macho_is_arm64_file(const char *path);
+Image *macho_image_for_handle(void *h);
+uint64_t macho_image_symbol(Image *im, const char *sym);   // "_name"
+void macho_set_init_args(int argc, char **argv, char **envp, char **apple, void *progvars);
+void macho_init_late(Image *im, CPU *c);
+
+// ---- hostlibs.c: native builds of app-bundled libraries (see the comment there)
+void *hostlib_open(const char *guest_path, const char *name, int mode);   // native handle, or NULL to emulate
+int hostlib_is_handle(void *h);
+void *hostlib_loaded(const char *guest_path, const char *name);   // already substituted for that arm64 file (RTLD_NOLOAD)
+int hostlib_enabled(void);
+const char *hostlib_alias(const char *name);   // a name the native library provides under another name
 extern char g_runtime_dir[1024];
 Image *image_for_addr(uint64_t a);
 

@@ -2,6 +2,7 @@
 // from arm64 guest images with the native (x86_64) Objective-C runtime, and
 // bridges objc_msgSend using each method's type encoding.
 #include "a64.h"
+#include <malloc/malloc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -33,6 +34,19 @@ typedef struct { uint64_t name, cls, instanceMethods, classMethods, protocols, i
 
 #define RO_META 1
 #define DATA_MASK 0x00007ffffffffff8ull
+
+// A guest class's read-only part. Once the native runtime has realized a class read in place,
+// its data word points at the runtime's class_rw_t (RW_REALIZED, bit 31 of its flags, which a
+// compiled class_ro_t never has) and the class_ro_t hangs off that (directly, or through a
+// class_rw_ext_t when the low bit is set).
+static gclass_ro_t *guest_ro(const gclass_t *g) {
+    uint64_t d = g->data & DATA_MASK;
+    if (!d || !(*(const uint32_t *)d & 0x80000000u)) return (gclass_ro_t *)d;
+    uint64_t p = ((const uint64_t *)d)[1];
+    if (p & 1) p = *(const uint64_t *)(p & ~1ull);
+    return (gclass_ro_t *)p;
+}
+static int guest_class_realized(const gclass_t *g) { uint64_t d = g->data & DATA_MASK; return d && (*(const uint32_t *)d & 0x80000000u); }
 
 typedef struct { uint64_t g, h; } Map;
 static Map cmap[8192]; static int ncmap;   // guest class/metaclass/protocol -> host
@@ -200,17 +214,23 @@ static uint64_t native_imps(uint64_t list) {
     return (uint64_t)nl;
 }
 static Class realize_class(Image *im, uint64_t gc);
-static Class realize_swift_class(Image *im, uint64_t gc) {
+static Class realize_inplace(Image *im, uint64_t gc, int objc);
+static Class realize_swift_class(Image *im, uint64_t gc) { return realize_inplace(im, gc, 0); }
+// objc: an Objective-C class (realizing its superclass must not run +initialize, which only the
+// first message may do); otherwise a Swift class.
+static Class realize_inplace(Image *im, uint64_t gc, int objc) {
     gclass_t *g = (gclass_t *)gc, *gm = (gclass_t *)g->isa;
     map_put(gc, gc); map_put((uint64_t)gm, (uint64_t)gm);
     if (g->superclass) {
         Class super = realize_class(im, g->superclass);
         if ((uint64_t)super != g->superclass) { g->superclass = (uint64_t)super; gm->superclass = (uint64_t)object_getClass((id)super); }
-        // the superclass must be realized (objc_readClassPair checks); +class does it
-        ((id (*)(id, SEL))objc_msgSend)((id)super, sel_registerName("class"));
+        // the superclass must be realized (objc_readClassPair checks); +class does it, and a
+        // lookup that does not initialize (class_respondsToSelector) for Objective-C classes
+        if (objc) class_respondsToSelector(object_getClass((id)super), sel_registerName("class"));
+        else ((id (*)(id, SEL))objc_msgSend)((id)super, sel_registerName("class"));
     }
     if (image_for_addr(gm->isa) && map_get(gm->isa)) gm->isa = map_get(gm->isa); // root metaclass copied from guest ObjC
-    gclass_ro_t *ro = (gclass_ro_t *)(g->data & DATA_MASK), *mro = (gclass_ro_t *)(gm->data & DATA_MASK);
+    gclass_ro_t *ro = guest_ro(g), *mro = guest_ro(gm);
     native_protolist(ro->baseProtocols);
     native_protolist(mro->baseProtocols);
     ro->baseMethods = native_imps(ro->baseMethods);
@@ -227,11 +247,17 @@ static Class realize_class(Image *im, uint64_t gc) {
     uint64_t h = map_get(gc); if (h) return (Class)h;
     if (is_swift_class(gc)) return realize_swift_class(im, gc);
     gclass_t *g = (gclass_t *)gc;
+    if (guest_class_realized(g)) return (Class)gc;   // read in place already
     gclass_ro_t *ro = (gclass_ro_t *)(g->data & DATA_MASK);
     gclass_t *gm = (gclass_t *)g->isa;
     gclass_ro_t *mro = gm ? (gclass_ro_t *)(gm->data & DATA_MASK) : NULL;
-    Class super = realize_class(im, g->superclass);
     const char *name = (const char *)ro->name;
+    // Read in place, as Swift classes are: guest code may refer to its own classes directly
+    // (clang emits adrp+add of _OBJC_CLASS_$_X, with no classref to rewrite, for a class defined
+    // in the same image), so the class object must keep its guest address. A class whose name
+    // the native runtime already has is copied and merged into the native one instead.
+    if (g->superclass && gm && !objc_getClass(name) && !getenv("A64RUN_OBJC_COPY_CLASSES")) return realize_inplace(im, gc, 1);
+    Class super = realize_class(im, g->superclass);
     Class cls = objc_allocateClassPair(super, name, 0);
     int fresh = cls != Nil;
     if (!cls) {
@@ -335,15 +361,16 @@ void objc_register_image(Image *im, CPU *c) {
     Sect nl = find_sect(im, "__objc_nlclslist");
     for (uint64_t o = 0; o < nl.size; o += 8) {
         uint64_t gc = *(uint64_t *)(nl.addr + o);
-        if (map_get(gc) == gc) continue;     // Swift class read in place (no +load)
+        if (map_get(gc) == gc && is_swift_class(gc)) continue;     // Swift class read in place (no +load)
         Class cls = (Class)(map_get(gc) ? map_get(gc) : gc);
         gclass_t *g = (gclass_t *)gc; gclass_t *gm = (gclass_t *)g->isa;
         if (!in_image(im, (uint64_t)gm)) { // metaclass pointer was repointed; look the guest one up again
             for (int m = 0; m < ncmap; m++) if (cmap[m].h == (uint64_t)object_getClass((id)cls) && in_image(im, cmap[m].g)) gm = (gclass_t *)cmap[m].g;
         }
         if (!in_image(im, (uint64_t)gm)) continue;
-        gclass_ro_t *mro = (gclass_ro_t *)(gm->data & DATA_MASK);
+        gclass_ro_t *mro = guest_ro(gm);
         uint64_t imp = find_load_imp(mro->baseMethods);
+        if (imp && !is_guest_text(imp)) imp = abi_guest_for_stub(imp);   // read in place: the list holds native stubs
         if (imp) guest_call4(imp, (uint64_t)cls, (uint64_t)sel_registerName("load"), 0, 0);
     }
     Sect nlc = find_sect(im, "__objc_nlcatlist");
@@ -357,35 +384,42 @@ void objc_register_image(Image *im, CPU *c) {
 }
 
 // ---------------------------------------------------------------- objc_msgSend bridging
-typedef struct { Class cls; SEL sel; Sig *sig; int known; } SigEnt;
+// Per (class, selector): the signature when the call needs marshalling, else the simple plan
+// (abi_simple_plan: which argument registers hold pointers; 0: unknown, all are converted), and
+// whether the selector is one handle_variadic takes over.
+typedef struct { Class cls; SEL sel; Sig *sig; int known; int plan; int vari; } SigEnt;
+static int is_variadic_sel(SEL sel);
 #define SIGC_CAP 65536
 static SigEnt sigc[SIGC_CAP];
 static pthread_mutex_t sigc_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static Sig *method_sig(Class cls, SEL sel) {
+static const SigEnt *method_ent(Class cls, SEL sel) {
     uint64_t h = (((uint64_t)cls * 31) ^ (uint64_t)sel) * 0x9E3779B97F4A7C15ull >> 48;
     // lock-free lookup: an entry's fields are written before `known` (release), never changed after
     for (int i = 0; i < SIGC_CAP; i++) {
         SigEnt *e = &sigc[(h + i) & (SIGC_CAP - 1)];
         if (!__atomic_load_n(&e->known, __ATOMIC_ACQUIRE)) break;
-        if (e->cls == cls && e->sel == sel) return e->sig;
+        if (e->cls == cls && e->sel == sel) return e;
     }
+    static const SigEnt none = { 0, 0, NULL, 1, 0, 1 };   // (full table: the slow, general path)
     pthread_mutex_lock(&sigc_lock);
     for (int i = 0; i < SIGC_CAP; i++) {
         SigEnt *e = &sigc[(h + i) & (SIGC_CAP - 1)];
-        if (e->known && e->cls == cls && e->sel == sel) { Sig *s = e->sig; pthread_mutex_unlock(&sigc_lock); return s; }
+        if (e->known && e->cls == cls && e->sel == sel) { pthread_mutex_unlock(&sigc_lock); return e; }
         if (!e->known) {
             Method m = class_getInstanceMethod(cls, sel);
             const char *types = m ? method_getTypeEncoding(m) : NULL;
             Sig *s = types ? sig_parse(types) : NULL;
-            if (s && !abi_needs_marshal(s)) s = NULL;
+            e->plan = 0;
+            if (s && !abi_needs_marshal(s)) { e->plan = abi_simple_plan(s); s = NULL; }
+            e->vari = is_variadic_sel(sel);
             e->cls = cls; e->sel = sel; e->sig = s; __atomic_store_n(&e->known, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&sigc_lock);
-            return s;
+            return e;
         }
     }
     pthread_mutex_unlock(&sigc_lock);
-    return NULL;
+    return &none;
 }
 
 // x86_64 va_list whose register areas are "used up", so every va_arg reads the
@@ -414,15 +448,17 @@ static const char *const g_vnames[] = { "stringWithFormat:", "localizedStringWit
     "dictionaryWithObjectsAndKeys:", "initWithObjectsAndKeys:", "addObjects:" };
 #define NVSEL (int)(sizeof g_vnames / sizeof *g_vnames)
 static SEL g_vsel[NVSEL]; static int g_vsel_ready;
-static int handle_variadic(CPU *c, id self, SEL sel) {
-    // selectors are unique: compare pointers before looking at names (this runs on every send)
+static int is_variadic_sel(SEL sel) {
+    // selectors are unique: compare pointers before looking at names
     if (!__atomic_load_n(&g_vsel_ready, __ATOMIC_ACQUIRE)) {
         for (int i = 0; i < NVSEL; i++) g_vsel[i] = sel_registerName(g_vnames[i]);
         __atomic_store_n(&g_vsel_ready, 1, __ATOMIC_RELEASE);
     }
-    int known = 0;
-    for (int i = 0; i < NVSEL; i++) if (sel == g_vsel[i]) known = 1;
-    if (!known) return 0;
+    for (int i = 0; i < NVSEL; i++) if (sel == g_vsel[i]) return 1;
+    return 0;
+}
+static int handle_variadic(CPU *c, id self, SEL sel) {
+    if (!is_variadic_sel(sel)) return 0;
     const char *n = sel_getName(sel);
     uint64_t sp = c->sp; x86_va va;
     if (!strcmp(n, "stringWithFormat:") || !strcmp(n, "localizedStringWithFormat:")) {
@@ -482,12 +518,19 @@ static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, vo
     IMP imp = class_getMethodImplementation(lookup, sel);
     uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)self; c->pc = g; return 1; }   // guest method: run it directly
-    if (handle_variadic(c, self, sel)) return 0;
-    Sig *s = method_sig(lookup, sel);
+    const SigEnt *e = method_ent(lookup, sel);
+    if (e->vari && handle_variadic(c, self, sel)) return 0;
+    Sig *s = e->sig;
     if (!s) { // generic register mapping is exact
-        HostCtx ctx; memset(&ctx, 0, sizeof ctx);
-        for (int i = 0; i < 6; i++) ctx.i[i] = bridge_prepare_arg(c, c->x[i]);
-        ctx.stk[0] = bridge_prepare_arg(c, c->x[6]); ctx.stk[1] = bridge_prepare_arg(c, c->x[7]); ctx.nstk = 2;
+        HostCtx ctx;                     // (a64_hostcall reads i, f, nstk and stk[0, nstk) only)
+        if (e->plan) {                   // the method's types are known: convert only its pointers
+            unsigned mask = (unsigned)e->plan >> 4;
+            for (int i = 0; i < 6; i++) ctx.i[i] = (mask >> i & 1) ? bridge_prepare_arg(c, c->x[i]) : c->x[i];
+            ctx.nstk = 0;
+        } else {
+            for (int i = 0; i < 6; i++) ctx.i[i] = bridge_prepare_arg(c, c->x[i]);
+            ctx.stk[0] = bridge_prepare_arg(c, c->x[6]); ctx.stk[1] = bridge_prepare_arg(c, c->x[7]); ctx.nstk = 2;
+        }
         for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
         a64_hostcall_safe(host_fn, &ctx);
         c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
@@ -498,8 +541,35 @@ static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, vo
     return 0;
 }
 
+// A64RUN_LOG_OBJC=1: print every message the guest sends (receiver class, selector, guest or native)
+static int g_log_objc = -1;
+static void log_send(CPU *c, id self, SEL sel, Class lookup, const char *how) {
+    IMP imp = class_getMethodImplementation(lookup, sel);
+    fprintf(stderr, "[objc] %c[%s %s]%s%s\n", class_isMetaClass(object_getClass(self)) ? '+' : '-',
+            class_getName(lookup), sel_getName(sel), how, guest_imp((uint64_t)imp) ? " (guest)" : "");
+    if (g_log_objc < 2) return;
+    // A64RUN_LOG_OBJC=2: also the first two arguments that are NSStrings (heap or tagged)
+    static Class nsstring; if (!nsstring) nsstring = objc_getClass("NSString");
+    Method m = class_getInstanceMethod(lookup, sel);
+    for (int i = 2; i < 4 && m; i++) {
+        uint64_t v = c->x[i];
+        char t[8]; method_getArgumentType(m, (unsigned)i, t, sizeof t);
+        if (t[0] != '@' || !v) continue;      // only arguments the method declares as objects
+        int obj = (v >> 63) ? 1 : (v > 0x100000 && !(v & 15) && malloc_size((void *)v) > 0);
+        if (!obj) continue;
+        Class k = object_getClass((id)v);
+        if (!k || !class_respondsToSelector(k, sel_registerName("isKindOfClass:"))) continue;
+        if (!((BOOL (*)(id, SEL, Class))objc_msgSend)((id)v, sel_registerName("isKindOfClass:"), nsstring)) continue;
+        const char *u = ((const char *(*)(id, SEL))objc_msgSend)((id)v, sel_registerName("UTF8String"));
+        if (u) fprintf(stderr, "[objc]    arg%d: \"%.400s\"%s\n", i - 2, u, strlen(u) > 400 ? "..." : "");
+    }
+}
 static void h_objc_msgSend(CPU *c) {
     id self = (id)c->x[0]; SEL sel = (SEL)c->x[1];
+    if (__builtin_expect(g_log_objc != 0, 0)) {
+        if (g_log_objc < 0) { const char *e = getenv("A64RUN_LOG_OBJC"); g_log_objc = e && *e && strcmp(e, "0") ? (atoi(e) > 1 ? 2 : 1) : 0; }
+        if (g_log_objc && self) log_send(c, self, sel, object_getClass(self), "");
+    }
     if (!self) { zero_ret(c); return; }
     send_common(c, self, sel, object_getClass(self), (void *)objc_msgSend, (void *)objc_msgSend_stret);
 }
@@ -520,7 +590,7 @@ static void h_objc_msgSendSuper(CPU *c) { // cls = superclass itself
     IMP imp = class_getMethodImplementation(s->cls, (SEL)c->x[1]);
     uint64_t g = guest_imp((uint64_t)imp);
     if (g) { c->x[0] = (uint64_t)s->receiver; c->pc = g; return; }
-    Sig *sg = method_sig(s->cls, (SEL)c->x[1]);
+    Sig *sg = method_ent(s->cls, (SEL)c->x[1])->sig;
     if (sg) { abi_call_host(c, (uint64_t)(abi_sig_ret_in_memory(sg) ? (void *)objc_msgSendSuper_stret : (void *)objc_msgSendSuper), sg, -1); return; }
     HostCtx ctx; memset(&ctx, 0, sizeof ctx);
     for (int i = 0; i < 6; i++) ctx.i[i] = c->x[i];
