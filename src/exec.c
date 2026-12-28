@@ -487,15 +487,30 @@ static int rewrite_open(Exec *x, char *const *argv, char *const *envp) {
 
     int direct = wait && !*in && !*outp && !*errp;
     size_t nargs = na > args_at ? na - args_at : 0;
-    char **nv = malloc((nargs + 12) * sizeof *nv), **nenv = malloc((ne + nenv_extra + 2) * sizeof *nenv);
+    char **nv = malloc((nargs + 13) * sizeof *nv), **nenv = malloc((ne + nenv_extra + 2) * sizeof *nenv);
     if (!nv || !nenv) { free(nv); free(nenv); goto native; }
+    // An app started in the background with no --stderr: its error output (a64run's own messages
+    // included, such as an unimplemented instruction) is appended to
+    // ~/Library/Logs/a64run/<app name>.log rather than thrown away.
+    char logp[PATH_MAX] = "";
+    const char *home = getenv("HOME");
+    if (!wait && !*errp && home && *home) {
+        const char *b = strrchr(ap, '/'); b = b ? b + 1 : ap;
+        size_t bl = strlen(b); if (bl > 4 && !strcmp(b + bl - 4, ".app")) bl -= 4;
+        if (snprintf(logp, sizeof logp, "%s/Library/Logs/a64run/%.*s.log", home, (int)bl, b) >= (int)sizeof logp) logp[0] = 0;
+    }
+    if (logp[0]) x->strs = strdup(logp);
     size_t k = 0;
     if (!direct) {
         nv[k++] = "/bin/sh"; nv[k++] = "-c";
-        nv[k++] = "i=$1 o=$2 e=$3 w=$4; shift 4; "
+        nv[k++] = "i=$1 o=$2 e=$3 w=$4 l=$5; shift 5; "
                   "if [ \"$w\" = 1 ]; then exec <\"${i:-/dev/stdin}\" >\"${o:-/dev/stdout}\" 2>\"${e:-/dev/stderr}\" \"$@\"; fi; "
-                  "\"$@\" <\"${i:-/dev/null}\" >\"${o:-/dev/null}\" 2>\"${e:-/dev/null}\" &";
+                  "if [ -z \"$e\" ] && [ -n \"$l\" ] && mkdir -p \"${l%/*}\" 2>/dev/null && "
+                  "{ echo \"--- $(date '+%Y-%m-%d %H:%M:%S') a64run $2\" >>\"$l\"; } 2>/dev/null; then e=$l; "
+                  "\"$@\" <\"${i:-/dev/null}\" >\"${o:-/dev/null}\" 2>>\"$e\" & else "
+                  "\"$@\" <\"${i:-/dev/null}\" >\"${o:-/dev/null}\" 2>\"${e:-/dev/null}\" & fi";
         nv[k++] = "sh"; nv[k++] = (char *)in; nv[k++] = (char *)outp; nv[k++] = (char *)errp; nv[k++] = wait ? "1" : "0";
+        nv[k++] = x->strs ? x->strs : "";
     }
     nv[k++] = g_self_exe; nv[k++] = exe;
     for (size_t i = 0; i < nargs; i++) nv[k++] = argv[args_at + i];
