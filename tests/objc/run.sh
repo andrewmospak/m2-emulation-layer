@@ -12,7 +12,7 @@ TIMEOUT=${TIMEOUT:-20}
 NATIVE=0
 GUI_TEST_CLICK=${GUI_TEST_CLICK:-1}; export GUI_TEST_CLICK
 if [ "$1" = "--native" ]; then NATIVE=1; shift; fi
-TESTS=${*:-"foundation_basics objc_classes gui_hello gui_controls"}
+TESTS=${*:-"foundation_basics objc_classes callplan_exc call_cache gui_hello gui_controls"}
 
 if [ $NATIVE -eq 0 ] && [ ! -x build/a64run ]; then echo "build/a64run missing (run make)"; exit 1; fi
 

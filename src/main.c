@@ -186,19 +186,29 @@ int main(int argc, char **argv, char **envp) {
         unsetenv("A64RUN_ARGV0");
     }
 
-    // arm64 C++ runtime (libc++, libc++abi, libunwind) built from LLVM: ../runtime/lib next to the binary
-    const char *rt = getenv("A64RUN_RUNTIME");
-    if (rt) snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", rt);
-    else {
+    // arm64 C++ runtime (libc++, libc++abi, libunwind) built from LLVM. Looked for in order:
+    // $A64RUN_RUNTIME, ../runtime/lib (and the other layouts) next to the binary, then
+    // ~/.a64run/runtime/lib (the installed copy's). A directory counts only if it holds libc++.1.dylib;
+    // with none, $A64RUN_RUNTIME (or nothing) is kept and macho.c warns at the first C++ library.
+    {
+        char cands[6][PATH_MAX + 64]; int nc = 0;
+        const char *rt = getenv("A64RUN_RUNTIME");
+        if (rt && *rt) snprintf(cands[nc++], sizeof cands[0], "%s", rt);
         char self[PATH_MAX], selfreal[PATH_MAX]; uint32_t sz = sizeof self;
         if (_NSGetExecutablePath(self, &sz) == 0 && realpath(self, selfreal)) {
             char *sl = strrchr(selfreal, '/'); if (sl) *sl = 0;
             const char *tries[] = { "/../runtime/lib", "/../lib/a64run", "/runtime/lib" };
-            for (int i = 0; i < 3; i++) {
-                char cand[PATH_MAX + 32], r2[PATH_MAX]; snprintf(cand, sizeof cand, "%s%s", selfreal, tries[i]);
-                if (realpath(cand, r2)) { snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", r2); break; }
-            }
+            for (int i = 0; i < 3; i++) snprintf(cands[nc++], sizeof cands[0], "%s%s", selfreal, tries[i]);
         }
+        const char *home = getenv("HOME");
+        if (home && *home) snprintf(cands[nc++], sizeof cands[0], "%s/.a64run/runtime/lib", home);
+        for (int i = 0; i < nc && !g_runtime_dir[0]; i++) {
+            char r2[PATH_MAX], lib[PATH_MAX + 32];
+            if (!realpath(cands[i], r2)) continue;
+            snprintf(lib, sizeof lib, "%s/libc++.1.dylib", r2);
+            if (access(lib, R_OK) == 0) snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", r2);
+        }
+        if (!g_runtime_dir[0] && rt && *rt) snprintf(g_runtime_dir, sizeof g_runtime_dir, "%s", rt);
     }
 
     bridge_init();

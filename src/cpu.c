@@ -688,8 +688,12 @@ static inline __attribute__((always_inline)) void exec_ldst(CPU *c, uint32_t in,
 }
 
 // ---------------------------------------------------------------- main loop
+// The struct is mmap'd, not malloc'd: a CPU can be made inside a signal handler (the first guest
+// signal on a native thread, or one arriving while a thread exits), which may have interrupted
+// malloc itself.
 CPU *cpu_new(size_t stack_size) {
-    CPU *c = calloc(1, sizeof *c);
+    CPU *c = mmap(NULL, sizeof *c, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (c == MAP_FAILED) { perror("a64run: cannot allocate a CPU"); abort(); }
     size_t guard = 0x4000;
     uint8_t *stk = mmap(NULL, stack_size + guard, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     mprotect(stk, guard, PROT_NONE);
@@ -703,7 +707,7 @@ void cpu_free(CPU *c) {
     if (!c) return;
     size_t guard = 0x4000;
     munmap((void *)(c->stack_lo - guard), (size_t)(c->stack_hi - c->stack_lo) + guard);
-    free(c);
+    munmap(c, sizeof *c);
 }
 
 int g_nojit;

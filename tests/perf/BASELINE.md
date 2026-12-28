@@ -157,3 +157,36 @@ Profile before -> after (`A64RUN_JIT_STATS=1`, helper calls executed):
   returns, and NZCV stores where a return may read the flags
 - sort, strings, cppmap, objcmsg, swiftwork: time is in the bridge (host calls and native-to-guest
   callbacks: argument scanning, the stack-argument copy, nesting levels), not in translated code
+
+## Call plans, direct host calls and host thunks
+
+- Date: 2026-12-27, same machine; base = commit 252df58, new = that plus the call-plan work.
+- Command: `RUNS=5 tests/perf/run.sh`, the two builds back to back (load average ~3-4: another
+  a64run session was running). All outputs identical to native.
+
+| benchmark | base s | new s | vs base | native s | slowdown base -> new |
+|-----------|-------:|------:|--------:|---------:|---------------------:|
+| fib       | 0.082 | 0.082 | 1.00x | 0.018 | 4.6x -> 4.6x |
+| hash      | 0.046 | 0.046 | 1.00x | 0.025 | 1.8x -> 1.8x |
+| libcall   | 0.577 | 0.086 | 6.71x | 0.047 | 12.3x -> 1.8x |
+| nbody     | 0.090 | 0.090 | 1.00x | 0.020 | 4.5x -> 4.5x |
+| sieve     | 0.059 | 0.060 | 0.98x | 0.053 | 1.1x -> 1.1x |
+| simdf     | 0.037 | 0.036 | 1.03x | 0.011 | 3.4x -> 3.3x |
+| sort      | 0.404 | 0.393 | 1.03x | 0.073 | 5.5x -> 5.4x |
+| strings   | 0.365 | 0.200 | 1.83x | 0.093 | 3.9x -> 2.2x |
+| threads   | 0.370 | 0.375 | 0.99x | 0.333 | 1.2x -> 1.1x |
+| cppmap    | 0.167 | 0.085 | 1.96x | 0.040 | 4.2x -> 2.1x |
+| objcmsg   | 0.225 | 0.171 | 1.32x | 0.031 | 7.5x -> 5.5x |
+| swiftwork | 0.274 | 0.131 | 2.09x | 0.035 | 7.8x -> 3.7x |
+
+Where the time went before (`sample`): `bridge_host_call` (signature lookups, scanning every
+integer argument for guest code, `maybe_block_c`, `image_for_code` in the dispatcher on every
+import), `a64_hostcall`, `exc_take_pending`, `a64_fp_sync`, and for Swift a 48-word copy of the
+guest stack per call. Now: imports are called from the translated block, simple ones with no
+bridge code; the rest through a cached plan. What remains:
+- sort: the native-to-guest callback round trip (`a64_callback`, a nesting level with `_setjmp`,
+  `cpu_run` and the dispatcher's lookup), about 50 ns per qsort comparison.
+- objcmsg: `class_getMethodImplementation` plus the message's argument handling per send.
+- swiftwork: Swift functions without a C signature (`$s...` symbols) still take the generic
+  Swift path (about 40% of its host calls).
+- strings: `snprintf` (formatted the arm64 way by `h_hostfmt`).

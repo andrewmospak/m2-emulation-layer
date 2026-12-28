@@ -38,6 +38,27 @@ static const vm_size_t g_vm_page_size = GPAGE, g_vm_page_mask = GPAGE - 1; stati
 
 __thread A64Tls a64_tls;
 uint64_t A64_MAGIC_RET;
+
+// a64run's own thread-locals (a64_tls and the others: one block per thread for the whole image)
+// are made by dyld on a thread's first use, with malloc. A signal handler of ours that touched
+// them while that malloc runs would make them again inside it (malloc's lock taken twice: an
+// abort). So the code native threads enter us through first makes them with signals blocked.
+// dyld's thread-local descriptor is { thunk, pthread key, offset }; the key's slot stays NULL until
+// the block exists.
+static size_t g_tlv_key;
+static void tlv_key_init(void) {
+    void **d; __asm__("movq _a64_tls@TLVP(%%rip), %0" : "=r"(d));
+    g_tlv_key = (uint32_t)(size_t)d[1];   // (the upper half holds other bits in larger images)
+}
+static __attribute__((noinline)) void tlv_make(void) {
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+    A64Tls *volatile t = &a64_tls; (void)t;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+static inline __attribute__((always_inline)) void tlv_ensure(void) {
+    void *v; __asm__("movq %%gs:(,%1,8), %0" : "=r"(v) : "r"(g_tlv_key));   // pthread_getspecific
+    if (__builtin_expect(!v, 0)) tlv_make();
+}
 int g_trace, g_log_calls;
 
 extern void a64_cb_entry(void);
@@ -45,7 +66,7 @@ static int guest_fn_takes_sret(uint64_t fn);
 
 // ---------------------------------------------------------------- address -> handler table
 typedef void (*special_fn)(CPU *c);
-typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; int swift; int fmt; uint64_t target; int plan; } Special;
+typedef struct { uint64_t addr; special_fn fn; const char *name; int ret_this; int cxx; Sig *sig; int nfixed; int swift; int fmt; uint64_t target; HostPlan *plan; } Special;
 #define SPECIAL_CAP 32768
 static Special specials[SPECIAL_CAP];
 static uint8_t *fake_region; static uint64_t fake_next;
@@ -108,33 +129,66 @@ typedef struct NestTab { int cap; CPU *c[]; } NestTab;
 static pthread_key_t nest_key; static pthread_once_t nest_once = PTHREAD_ONCE_INIT;
 // Thread exit. The table is malloc'd, not part of the thread's TLS block (macOS frees that block
 // before this destructor runs).
-static void nest_free(void *p) { NestTab *t = p; for (int i = 0; i < t->cap; i++) free(t->c[i]); free(t); }
+// The table and the level CPUs are mmap'd, as cpu_new's are (made inside signal handlers too),
+// and freed with signals blocked (a handler interrupting the teardown would need a level).
+static void *nest_alloc(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static size_t nest_tab_size(int cap) { return sizeof(NestTab) + (size_t)cap * sizeof(CPU *); }
+static void nest_free(void *p) {
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+    NestTab *t = p;
+    for (int i = 0; i < t->cap; i++) if (t->c[i]) munmap(t->c[i], sizeof(CPU));
+    munmap(t, nest_tab_size(t->cap));
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
 static void nest_init(void) { pthread_key_create(&nest_key, nest_free); }
 // A thread a64run did not start (a native thread calling a guest callback, a signal on a native
 // thread) gets its CPU and guest stack on first use; they are freed when the thread exits. The key's
 // value, not the TLS block (see above), holds the CPU.
 static pthread_key_t tcpu_key; static pthread_once_t tcpu_once = PTHREAD_ONCE_INIT;
 static void tcpu_free(void *p) {
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
     if (a64_tls.cpu == p) a64_tls.cpu = NULL;   // a later destructor running guest code makes a new one
     cpu_free(p);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 static void tcpu_init(void) { pthread_key_create(&tcpu_key, tcpu_free); }
 CPU *a64_thread_cpu(void) {
+    tlv_ensure();
     CPU *c = cur_cpu;
     if (c) return c;
+    // A guest signal handler may run on this thread while its CPU is being made (a signal sent
+    // to a thread that has just started): it would make one too, inside the interrupted malloc.
+    // So signals wait until the CPU is in place.
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
     pthread_once(&tcpu_once, tcpu_init);
-    c = cpu_new(8 << 20);
-    cur_cpu = c;
-    pthread_setspecific(tcpu_key, c);
+    c = cur_cpu;
+    if (!c) {
+        c = cpu_new(8 << 20);
+        cur_cpu = c;
+        pthread_setspecific(tcpu_key, c);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     return c;
 }
+static CPU *nest_new_locked(A64Tls *T, int depth);
+// Made with signals blocked: a guest handler interrupting the callocs below would need a level
+// of its own and call calloc inside the interrupted one. (Once per depth and thread.)
 static __attribute__((noinline)) CPU *nest_new(A64Tls *T, int depth) {
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+    CPU *g = nest_new_locked(T, depth);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return g;
+}
+static CPU *nest_new_locked(A64Tls *T, int depth) {
     pthread_once(&nest_once, nest_init);
     NestTab *t = T->ntab;
     if (!t || depth >= t->cap) {
         int cap = t ? t->cap * 2 : 16;
         while (cap <= depth) cap *= 2;
-        NestTab *n = calloc(1, sizeof *n + (size_t)cap * sizeof(CPU *));
+        NestTab *n = nest_alloc(nest_tab_size(cap));
         if (!n) { fprintf(stderr, "a64run: out of memory for host->guest call level %d\n", depth); abort(); }
         n->cap = cap;
         if (t) memcpy(n->c, t->c, (size_t)t->cap * sizeof(CPU *));
@@ -145,7 +199,7 @@ static __attribute__((noinline)) CPU *nest_new(A64Tls *T, int depth) {
     }
     CPU *g = t->c[depth];
     if (!g) {
-        g = calloc(1, sizeof *g);
+        g = nest_alloc(sizeof *g);
         if (!g) { fprintf(stderr, "a64run: out of memory for host->guest call level %d\n", depth); abort(); }
         g->tsd[0] = (uint64_t)g->tsd;
         t->c[depth] = g;
@@ -238,11 +292,13 @@ uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 // called from a64_cb_entry: frame = ints[6], xmm[8], stack[8]. A C function pointer called
 // natively: fills the level's CPU straight from the native frame (what guest_invoke would do with
 // the equivalent GuestArgs).
-void a64_callback(uint64_t gaddr, uint64_t *frame) {
+// sret: the stub's answer of guest_fn_takes_sret for gaddr (found when the stub was made).
+void a64_callback(uint64_t gaddr, uint64_t *frame, uint64_t sret) {
+    tlv_ensure();
     A64Tls *T = &a64_tls;
     CPU *c = T->cpu;
     if (!c) c = a64_thread_cpu();
-    int k = guest_fn_takes_sret(gaddr);   // the native sret pointer (first int) goes to x8
+    int k = (int)(sret & 1);   // the native sret pointer (first int) goes to x8
     int depth;
     CPU *g = level_claim(T, &depth);
     level_state(g, c);
@@ -280,6 +336,7 @@ typedef struct { uint64_t g, h; } StubEnt;
 static StubEnt stubs[STUB_CAP];
 
 uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr) {
+    int sret = guest_fn_takes_sret(gaddr);
     pthread_mutex_lock(&stub_lock);
     uint64_t h = (gaddr * 0x9E3779B97F4A7C15ull) >> (64 - STUB_CAP_LOG2);
     StubEnt *e = NULL;
@@ -293,7 +350,8 @@ uint64_t bridge_host_ptr_for_guest_fn(uint64_t gaddr) {
         uint64_t entry = (uint64_t)a64_cb_entry;
         p[0] = 0x49; p[1] = 0xBB; memcpy(p + 2, &gaddr, 8);  // movabs r11, gaddr
         p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &entry, 8); // movabs rax, entry
-        p[20] = 0xFF; p[21] = 0xE0;                            // jmp rax
+        p[20] = 0x41; p[21] = 0xBA; uint32_t k = (uint32_t)sret; memcpy(p + 22, &k, 4);   // mov r10d, sret
+        p[26] = 0xFF; p[27] = 0xE0;                            // jmp rax
         e->g = gaddr; e->h = (uint64_t)p;
     }
     uint64_t r = e->h;
@@ -406,8 +464,11 @@ static void h_Block_object_assign(CPU *c) {
 // images are added; it only grows, so a stale view is merely less tight). A value outside it and
 // outside the guest stack is neither guest code nor a guest block, so conv_arg would return it
 // unchanged.
-static uint64_t hull_lo = ~0ull, hull_hi; static int hull_n;
-static __attribute__((noinline)) void hull_update(void) {
+uint64_t a64_hull_lo = ~0ull, a64_hull_hi; int a64_hull_n;
+#define hull_lo a64_hull_lo
+#define hull_hi a64_hull_hi
+#define hull_n a64_hull_n
+void a64_hull_update(void) {
     int n = __atomic_load_n(&g_nimages, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++) {
         Image *im = g_images[i];
@@ -422,7 +483,7 @@ static __attribute__((noinline)) void hull_update(void) {
     __atomic_store_n(&hull_n, n, __ATOMIC_RELEASE);
 }
 static inline int maybe_guest_ptr(CPU *c, uint64_t v) {
-    if (__builtin_expect(__atomic_load_n(&hull_n, __ATOMIC_ACQUIRE) != g_nimages, 0)) hull_update();
+    if (__builtin_expect(__atomic_load_n(&hull_n, __ATOMIC_ACQUIRE) != g_nimages, 0)) a64_hull_update();
     return (v >= __atomic_load_n(&hull_lo, __ATOMIC_RELAXED) && v < __atomic_load_n(&hull_hi, __ATOMIC_RELAXED)) ||
            (v >= c->stack_lo && v <= c->stack_hi);
 }
@@ -435,6 +496,21 @@ uint64_t bridge_prepare_ptr(uint64_t v) {
     return v;
 }
 #define conv_arg bridge_prepare_ptr
+
+// Addresses inside a guest image's mapping (not merely inside the hull, which can take in heap
+// memory between images) that conv_arg returned unchanged: data such as CFSTR constants and C
+// strings, or a global block already converted. What lies at an image address does not turn into
+// code or a new block later, so the answer is kept (a direct-mapped table of single words: a
+// racing write loses an entry, never corrupts one). Heap addresses are never kept: a freed
+// buffer's address can come back as a new block.
+static uint64_t g_noconv[4096];
+static inline uint64_t conv_image(uint64_t v) {
+    uint64_t *e = &g_noconv[(v >> 3) * 0x9E3779B97F4A7C15ull >> 52];
+    if (__atomic_load_n(e, __ATOMIC_RELAXED) == v) return v;
+    uint64_t w = conv_arg(v);
+    if (w == v && image_for_addr(v)) __atomic_store_n(e, v, __ATOMIC_RELAXED);
+    return w;
+}
 
 // ---------------------------------------------------------------- indirect-result (sret) detection
 // arm64 passes the address for a large returned value in x8; x86_64 passes it as
@@ -613,40 +689,166 @@ static void log_str_args(CPU *c) {
     }
 }
 
-static int bridge_host_call_inner(CPU *c, uint64_t fn);
+// A function with a call plan (HostPlan, set_plan): its arguments go straight from the guest
+// registers (and stack) to the native ones; only the parameters that may hold guest code or a
+// block are looked at, and the result is extended as the arm64 caller expects (Apple: to 32 bits
+// for the small types; to 64 here, as abi_call_host does).
+static inline uint64_t plan_ptr(CPU *c, uint64_t v) {
+    if (!maybe_guest_ptr(c, v)) return v;
+    if (v >= c->stack_lo && v <= c->stack_hi) { maybe_block_c(c, v); return v; }   // the guest stack holds no code
+    return conv_image(v);
+}
+// The argument registers that may hold guest code or a block, converted where they are (x0-x5
+// are not preserved across a call, so the guest cannot tell).
+void bridge_plan_args(CPU *c, const HostPlan *p) {
+    for (int i = 0; i < 6; i++) if (p->chk >> i & 1) { uint64_t v = c->x[i], w = plan_ptr(c, v); if (w != v) c->x[i] = w; }
+}
+void bridge_plan_arg(CPU *c, int i) { uint64_t v = c->x[i], w = plan_ptr(c, v); if (w != v) c->x[i] = w; }
+// Plan entry stubs (HostPlan.stub): mov rax, rdi; the argument registers from the CPU struct at rax;
+// jmp fn. Frameless, so an exception thrown by fn unwinds straight into a64_plan_entry.
+static uint8_t *pstub_region; static size_t pstub_used;
+#define PSTUB_SIZE 128
+#define PSTUB_REGION ((size_t)32768 * PSTUB_SIZE)
+static void *plan_stub(uint64_t fn, const HostPlan *p) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!pstub_region) {
+        void *m = mmap(NULL, PSTUB_REGION, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_JIT, -1, 0);
+        pstub_region = m == MAP_FAILED ? NULL : m;
+    }
+    if (!pstub_region || pstub_used + PSTUB_SIZE > PSTUB_REGION) { pthread_mutex_unlock(&lock); return NULL; }
+    uint8_t *q = pstub_region + pstub_used, *b = q; pstub_used += PSTUB_SIZE;
+    pthread_mutex_unlock(&lock);
+    static const uint8_t ireg[6] = { 7, 6, 2, 1, 8, 9 };   // rdi rsi rdx rcx r8 r9
+    *q++ = 0x48; *q++ = 0x89; *q++ = 0xF8;                  // mov rax, rdi
+    for (int k = 0; k < p->nint && k < 6; k++) {           // mov reg, [rax + x_k]
+        int32_t d = (int32_t)offsetof(CPU, x) + 8 * k;
+        *q++ = (uint8_t)(0x48 | (ireg[k] >= 8 ? 4 : 0)); *q++ = 0x8B; *q++ = (uint8_t)(0x80 | ((ireg[k] & 7) << 3));
+        memcpy(q, &d, 4); q += 4;
+    }
+    for (int k = 0; k < p->nflt && k < 8; k++) {           // movq xmmk, [rax + v_k]
+        int32_t d = (int32_t)(offsetof(CPU, vr) + 16 * k);
+        *q++ = 0xF3; *q++ = 0x0F; *q++ = 0x7E; *q++ = (uint8_t)(0x80 | (k << 3));
+        memcpy(q, &d, 4); q += 4;
+    }
+    *q++ = 0x49; *q++ = 0xBB; memcpy(q, &fn, 8); q += 8;     // mov r11, fn
+    *q++ = 0x41; *q++ = 0xFF; *q++ = 0xE3;                  // jmp r11
+    return b;
+}
+
+static __attribute__((noinline)) int plan_call(CPU *c, uint64_t fn, const HostPlan *p) {
+    HostCtx ctx;
+    for (int i = 0; i < 6; i++) ctx.i[i] = c->x[i];
+    if (__builtin_expect(p->chk, 0))
+        for (int i = 0; i < 6; i++) if (p->chk >> i & 1) ctx.i[i] = plan_ptr(c, ctx.i[i]);
+    for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
+    ctx.nstk = p->nstk;
+    for (int k = 0; k < p->nstk; k++) {
+        uint64_t v;
+        switch (p->stk[k].src) {
+        case PS_X: v = c->x[p->stk[k].off]; break;
+        case PS_V: v = c->vr[p->stk[k].off].d[0]; break;
+        default: {
+            const uint8_t *a = (const uint8_t *)(c->sp + p->stk[k].off);
+            switch (p->stk[k].size) {
+            case 1: v = p->stk[k].sign ? (uint64_t)(int64_t)*(const int8_t *)a : *a; break;
+            case 2: { uint16_t h; memcpy(&h, a, 2); v = p->stk[k].sign ? (uint64_t)(int64_t)(int16_t)h : h; break; }
+            case 4: { uint32_t w; memcpy(&w, a, 4); v = p->stk[k].sign ? (uint64_t)(int64_t)(int32_t)w : w; break; }
+            default: memcpy(&v, a, 8); break;
+            }
+        } }
+        if (p->stk[k].chk) v = plan_ptr(c, v);
+        ctx.stk[k] = v;
+    }
+    a64_hostcall_safe((void *)fn, &ctx);
+    uint64_t r = ctx.rax;
+    switch (p->ret) {
+    case PR_PTR: { uint64_t g0 = guest_for_any_stub(r); if (g0) r = g0; break; }   // a guest function handed back
+    case PR_I32S: r = (uint64_t)(int64_t)(int32_t)r; break;
+    case PR_I32U: r = (uint32_t)r; break;
+    case PR_I16S: r = (uint64_t)(int64_t)(int16_t)r; break;
+    case PR_I16U: r = (uint16_t)r; break;
+    case PR_I8S: r = (uint64_t)(int64_t)(int8_t)r; break;
+    case PR_I8U: r = (uint8_t)r; break;
+    default: break;
+    }
+    c->x[0] = r; c->x[1] = ctx.rdx;
+    memset(&c->vr[0], 0, 16);
+    if (p->ret == PR_F32) c->vr[0].s[0] = (uint32_t)ctx.xmm0; else c->vr[0].d[0] = ctx.xmm0;
+    memset(&c->vr[1], 0, 16); c->vr[1].d[0] = ctx.xmm1;
+    return 0;
+}
+
+// A64RUN_JIT_STATS=1 (or A64RUN_HOST_STATS=1): calls through bridge_host_call per host function and
+// path, printed at exit (calls translated code makes straight to a pure function are not counted).
+enum { HS_PLAN, HS_SPECIAL, HS_SIG, HS_GENERIC, HS_SWIFT, HS_N };
+typedef struct { uint64_t fn, n[HS_N]; } HostStat;
+#define HSTAT_CAP 4096
+static HostStat *g_hstat; static int g_hstat_on = -1;
+static void hstat_report(void) {
+    uint64_t tot[HS_N] = {0}; int nz = 0;
+    for (int i = 0; i < HSTAT_CAP; i++) if (g_hstat[i].fn) { nz++; for (int k = 0; k < HS_N; k++) tot[k] += g_hstat[i].n[k]; }
+    fprintf(stderr, "a64run host calls: %llu plan, %llu special, %llu signature, %llu generic, %llu generic swift (%d functions)\n",
+            (unsigned long long)tot[0], (unsigned long long)tot[1], (unsigned long long)tot[2], (unsigned long long)tot[3], (unsigned long long)tot[4], nz);
+    for (int r = 0; r < 25; r++) {
+        int best = -1; uint64_t bn = 0;
+        for (int i = 0; i < HSTAT_CAP; i++) {
+            uint64_t n = 0; for (int k = 0; k < HS_N; k++) n += g_hstat[i].n[k];
+            if (g_hstat[i].fn && n > bn) { bn = n; best = i; }
+        }
+        if (best < 0) break;
+        HostStat *h = &g_hstat[best];
+        Special *sp = special_slot(h->fn, 0); Dl_info di;
+        const char *nm = sp && sp->name ? sp->name : dladdr((void *)h->fn, &di) && di.dli_sname ? di.dli_sname : "?";
+        static const char *const pn[HS_N] = { "plan", "special", "signature", "generic", "swift" };
+        int k = 0; for (int j = 1; j < HS_N; j++) if (h->n[j] > h->n[k]) k = j;
+        fprintf(stderr, "  %12llu  %-9s %s\n", (unsigned long long)bn, pn[k], nm);
+        h->fn = 0;
+    }
+}
+// Set up once by bridge_init, before any guest code (or thread) runs: the table is in place before
+// the switch turns on, so no thread can see the switch on and the table missing.
+static void hstat_init(void) {
+    if (getenv("A64RUN_JIT_STATS") || getenv("A64RUN_JITSTATS") || getenv("A64RUN_HOST_STATS")) {
+        g_hstat = calloc(HSTAT_CAP, sizeof *g_hstat);
+        if (g_hstat) { atexit(hstat_report); __atomic_store_n(&g_hstat_on, 1, __ATOMIC_RELEASE); return; }
+    }
+    __atomic_store_n(&g_hstat_on, 0, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline)) void hstat_count(uint64_t fn, int path) {
+    if (__atomic_load_n(&g_hstat_on, __ATOMIC_ACQUIRE) <= 0) return;   // (not set up yet, or off)
+    uint64_t h = (fn * 0x9E3779B97F4A7C15ull) >> 52;
+    for (int i = 0; i < HSTAT_CAP; i++) {
+        HostStat *e = &g_hstat[(h + i) & (HSTAT_CAP - 1)];
+        uint64_t k = __atomic_load_n(&e->fn, __ATOMIC_RELAXED);
+        if (!k && __atomic_compare_exchange_n(&e->fn, &k, fn, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) k = fn;
+        if (k == fn) { __atomic_add_fetch(&e->n[path], 1, __ATOMIC_RELAXED); return; }
+    }
+}
+#define HSTAT(fn, path) do { if (__builtin_expect(g_hstat_on != 0, 0)) hstat_count(fn, path); } while (0)
+
+static int host_call_generic(CPU *c, uint64_t fn, Special *s);
+// The hot path stays small (the generic call's large frame is out of line): the FP environment
+// and pending-exception checks are inline, and so are the stub and table lookups.
 int bridge_host_call(CPU *c, uint64_t fn) {
-    a64_fp_sync(c);
-    int r = bridge_host_call_inner(c, fn);
-    if (exc_take_pending(c)) return 1;
+    if (__builtin_expect((c->fpcr & A64_FPCR_HOST) | a64_fpcr_touched, 0)) a64_fp_sync(c);
+    int r;
+    uint64_t g = guest_for_any_stub(fn);
+    Special *s;
+    if (g) { c->pc = g; r = 1; }      // our own stub around guest code: run it directly
+    else if ((s = special_slot(fn, 0)) && s->plan && !s->fn && !s->sig && !g_log_calls) {
+        HSTAT(fn, HS_PLAN);
+        if (s->plan->stub) return a64_plan_entry(c, s->plan);   // (which takes a pending exception itself)
+        r = plan_call(c, fn, s->plan);
+    }
+    else if (s && s->fn) { HSTAT(fn, HS_SPECIAL); c->pc = fn; s->fn(c); r = c->pc != fn; }
+    else r = host_call_generic(c, fn, s);
+    if (__builtin_expect(__atomic_load_n(&a64_any_pending, __ATOMIC_RELAXED), 0) && exc_take_pending(c)) return 1;
     return r;
 }
-static int bridge_host_call_inner(CPU *c, uint64_t fn) {
-    uint64_t g = guest_for_any_stub(fn);
-    if (g) { c->pc = g; return 1; }      // our own stub around guest code: run it directly
-    Special *s = special_slot(fn, 0);
-    if (s && s->plan && !s->fn && !s->sig && !g_log_calls) {
-        // A plain C function (abi_simple_plan): its argument registers only, pointers converted.
-        HostCtx ctx;
-        unsigned mask = (unsigned)s->plan >> 4;
-        for (int i = 0; i < 6; i++) {
-            uint64_t v = c->x[i];
-            if ((mask >> i & 1) && maybe_guest_ptr(c, v)) {
-                if (v >= c->stack_lo && v <= c->stack_hi) maybe_block_c(c, v);
-                else v = conv_arg(v);
-            }
-            ctx.i[i] = v;
-        }
-        for (int i = 0; i < 8; i++) ctx.f[i] = c->vr[i].d[0];
-        ctx.nstk = 0;
-        a64_hostcall_safe((void *)fn, &ctx);
-        c->x[0] = ctx.rax; c->x[1] = ctx.rdx;
-        { uint64_t g0 = guest_for_any_stub(ctx.rax); if (g0) c->x[0] = g0; }   // a guest function handed back
-        memset(&c->vr[0], 0, 16); c->vr[0].d[0] = ctx.xmm0;
-        memset(&c->vr[1], 0, 16); c->vr[1].d[0] = ctx.xmm1;
-        return 0;
-    }
-    if (s && s->fn) { c->pc = fn; s->fn(c); return c->pc != fn; }
+static __attribute__((noinline)) int host_call_generic(CPU *c, uint64_t fn, Special *s) {
     if (s && s->sig) {
+        HSTAT(fn, HS_SIG);
         if (g_log_calls) fprintf(stderr, "[a64run] -> %s (marshalled)\n", s->name ? s->name : "?");
         abi_call_host(c, fn, s->sig, s->sig ? s->nfixed : -1); return 0;
     }
@@ -663,6 +865,7 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     // its context travel separately; a C callback stub would drop swiftself). If
     // native code calls one, the fault handler runs it with the right convention.
     int swift = (s && s->swift) || host_fn_is_swift(fn);
+    HSTAT(fn, swift ? HS_SWIFT : HS_GENERIC);
     // C functions with struct results are described by the signature table; this
     // heuristic only covers C++ (mangled) host functions returning classes by value.
     if (s && s->cxx && call_site_has_sret(c->x[30])) ints[ni++] = c->x[8];
@@ -670,7 +873,7 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
         uint64_t v = c->x[i];
         if (maybe_guest_ptr(c, v)) {
             if (v >= c->stack_lo && v <= c->stack_hi) maybe_block_c(c, v);   // the guest stack holds no code
-            else if (!swift) v = conv_arg(v);
+            else if (!swift) v = conv_image(v);
             else if (is_guest_text(v)) v = bridge_any_stub(v);
             else maybe_block_c(c, v);
         }
@@ -682,6 +885,22 @@ static int bridge_host_call_inner(CPU *c, uint64_t fn) {
     const uint64_t *gs = (const uint64_t *)c->sp;
     int nw = HOST_STACK_WORDS;
     if (c->sp >= c->stack_lo && c->sp < c->stack_hi && (c->stack_hi - c->sp) / 8 < (uint64_t)nw) nw = (int)((c->stack_hi - c->sp) / 8);
+    // The caller's outgoing argument area lies below its frame record: on Darwin x29 always
+    // addresses a valid frame record (of the caller, or of an ancestor when the caller is
+    // frameless), so no argument is at or above x29. (Swift async frames tag x29 with bit 60:
+    // outside the range, the full count stays.) Most calls copy a few words instead of 48.
+    // Code that uses x29 as a scratch register (hand-written assembly) breaks that rule, so the
+    // bound is taken only when x29 looks like a frame record: the saved frame pointer ends the
+    // chain or lies above it (inside the guest stack), and the saved return address is guest code
+    // (or the end of a host->guest call).
+    uint64_t fp = c->x[29];
+    if (fp >= c->sp && fp < c->sp + (uint64_t)nw * 8 && !(fp & 15)) {
+        uint64_t sfp = ((const uint64_t *)fp)[0], slr = ((const uint64_t *)fp)[1];
+        int in_stk = c->sp >= c->stack_lo && c->sp < c->stack_hi;
+        if ((sfp == 0 || (sfp > fp && !(sfp & 7) && (!in_stk || sfp <= c->stack_hi))) &&
+            (slr - c->code_lo < c->code_hi - c->code_lo || slr == A64_MAGIC_RET || is_guest_text(slr)))
+            nw = (int)((fp - c->sp) / 8);
+    }
     for (int i = 0; i < 6; i++) ctx.i[i] = ints[i];
     for (int k = 6; k < ni; k++) ctx.stk[k - 6] = ints[k];
     memcpy(&ctx.stk[ni - 6], gs, (size_t)nw * 8);   // the guest stack words, copied once
@@ -1248,25 +1467,38 @@ static pthread_key_t tlv_keys[A64_MAX_IMAGES]; static int tlv_key_made[A64_MAX_I
 static pthread_mutex_t tlv_lock = PTHREAD_MUTEX_INITIALIZER;
 extern void _tlv_atexit(void (*fn)(void *), void *arg);
 typedef struct { int idx; int pad[3]; } TlvHdr;   // 16 bytes before the block's data
-static void tlv_block_free(void *p) {
+static void tlv_block_free(void *p) {   // (signals blocked: a handler using a thread-local would make a block inside this free)
+    sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
     TlvHdr *h = p;
     if (pthread_getspecific(tlv_keys[h->idx]) == p) pthread_setspecific(tlv_keys[h->idx], NULL);
     free(p);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 static void h_tlv_bootstrap(CPU *c) {
     uint64_t *desc = (uint64_t *)c->x[0];
     Image *im = image_for_addr((uint64_t)desc);
     int idx = 0; for (int i = 0; i < g_nimages; i++) if (g_images[i] == im) idx = i;
-    pthread_mutex_lock(&tlv_lock);
-    if (!tlv_key_made[idx]) { pthread_key_create(&tlv_keys[idx], NULL); tlv_key_made[idx] = 1; }
-    pthread_mutex_unlock(&tlv_lock);
-    TlvHdr *h = pthread_getspecific(tlv_keys[idx]);
-    if (!h && im) {
-        h = calloc(1, sizeof *h + im->tlv_total_len + 16);
-        h->idx = idx;
-        if (im->tlv_init_len) memcpy(h + 1, (void *)im->tlv_init, im->tlv_init_len);
-        pthread_setspecific(tlv_keys[idx], h);
-        _tlv_atexit(tlv_block_free, h);
+    // Guest signal handlers use thread-locals too, also when the signal interrupted this function:
+    // the common case takes no lock (a handler that siglongjmps out, or one on the same thread
+    // waiting for the lock it interrupted, would leave it held for good), and the key is made with
+    // signals blocked.
+    // The block is made (calloc, _tlv_atexit: both take locks) with signals blocked as well, so a
+    // handler using a thread-local cannot interrupt it and recurse into those locks.
+    TlvHdr *h = __atomic_load_n(&tlv_key_made[idx], __ATOMIC_ACQUIRE) ? pthread_getspecific(tlv_keys[idx]) : NULL;
+    if (!h) {
+        sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+        pthread_mutex_lock(&tlv_lock);
+        if (!tlv_key_made[idx]) { pthread_key_create(&tlv_keys[idx], NULL); __atomic_store_n(&tlv_key_made[idx], 1, __ATOMIC_RELEASE); }
+        pthread_mutex_unlock(&tlv_lock);
+        h = pthread_getspecific(tlv_keys[idx]);
+        if (!h && im) {
+            h = calloc(1, sizeof *h + im->tlv_total_len + 16);
+            h->idx = idx;
+            if (im->tlv_init_len) memcpy(h + 1, (void *)im->tlv_init, im->tlv_init_len);
+            pthread_setspecific(tlv_keys[idx], h);
+            _tlv_atexit(tlv_block_free, h);
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
     }
     c->x[0] = (uint64_t)(h + 1) + desc[2];
 }
@@ -1828,12 +2060,75 @@ static void h_alias(CPU *c) {
 
 // A plain C function (scalars in registers only): calls to it skip the generic path's argument
 // scan and guest stack copy (see bridge_host_call_inner). Not for anything Swift, C++ or special.
-static void set_plan(uint64_t a, Sig *sg, const char *name) {
-    int plan = abi_simple_plan(sg);
-    if (!plan || image_for_addr(a) || host_fn_is_swift(a)) return;
+// Pure functions (HostPlan.pure): libSystem functions that only work on the data they are given:
+// they never call back into the program, never throw, and take no pointer that would need
+// converting (a guest function or block) - translated code calls them directly (jit.c), with the
+// arguments in registers. Those that compute with the FP environment are marked 'f' (the guest's
+// rounding mode must be applied first: a64_fp_sync).
+static const char *const g_pure_names[] = {
+    "memcpy", "memmove", "memset", "memcmp", "bcmp", "bzero", "bcopy", "memchr", "memrchr", "memmem", "memccpy",
+    "memset_pattern4", "memset_pattern8", "memset_pattern16",
+    "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strchr", "strrchr", "strstr",
+    "strcasestr", "strnstr", "strcpy", "strncpy", "strlcpy", "strlcat", "strcat", "strncat", "stpcpy", "stpncpy",
+    "strspn", "strcspn", "strpbrk", "strdup", "strndup", "strsep", "strtok_r", "index", "rindex",
+    "wcslen", "wcscmp", "wcsncmp", "wcschr", "wcsrchr", "wcscpy", "wcsncpy", "wmemcpy", "wmemmove", "wmemset", "wmemcmp", "wmemchr",
+    "__memcpy_chk", "__memmove_chk", "__memset_chk", "__strcpy_chk", "__strncpy_chk", "__strcat_chk",
+    "__strncat_chk", "__stpcpy_chk", "__stpncpy_chk", "__strlcpy_chk", "__strlcat_chk", "__memccpy_chk",
+    "malloc", "calloc", "realloc", "reallocf", "free", "valloc", "aligned_alloc", "posix_memalign", "malloc_size",
+    "malloc_good_size", "malloc_usable_size",
+    "abs", "labs", "llabs", "imaxabs", "rand", "random", "srand", "srandom", "rand_r", "arc4random", "arc4random_uniform",
+    "atoi", "atol", "atoll", "strtol", "strtoul", "strtoll", "strtoull", "strtoimax", "strtoumax",
+    "toupper", "tolower", "__toupper", "__tolower", "__tolower_l", "__toupper_l", "toupper_l", "tolower_l",
+    "isalnum", "isalpha", "isdigit", "isspace", "isupper", "islower", "isxdigit", "ispunct", "isprint", "isgraph",
+    "iscntrl", "isblank", "isascii", "digittoint", "__maskrune", "__maskrune_l", "___tolower", "___toupper",
+    "towlower", "towupper", "iswalpha", "iswspace", "iswdigit", "iswalnum", "iswupper", "iswlower",
+    "__error", "pthread_self", "pthread_getspecific", "pthread_setspecific", "pthread_mutex_lock",
+    "pthread_mutex_unlock", "pthread_mutex_trylock", "os_unfair_lock_lock", "os_unfair_lock_unlock",
+    "os_unfair_lock_trylock", "mach_absolute_time", "clock_gettime", "clock_gettime_nsec_np", "gettimeofday",
+    "f:strtod", "f:strtof", "f:atof",
+    "f:sqrt", "f:sqrtf", "f:sin", "f:sinf", "f:cos", "f:cosf", "f:tan", "f:tanf", "f:asin", "f:asinf",
+    "f:acos", "f:acosf", "f:atan", "f:atanf", "f:atan2", "f:atan2f", "f:sinh", "f:cosh", "f:tanh",
+    "f:sinhf", "f:coshf", "f:tanhf", "f:exp", "f:expf", "f:exp2", "f:exp2f", "f:expm1", "f:expm1f",
+    "f:log", "f:logf", "f:log2", "f:log2f", "f:log10", "f:log10f", "f:log1p", "f:log1pf", "f:pow", "f:powf",
+    "f:cbrt", "f:cbrtf", "f:hypot", "f:hypotf", "f:fmod", "f:fmodf", "f:floor", "f:floorf", "f:ceil", "f:ceilf",
+    "f:round", "f:roundf", "f:trunc", "f:truncf", "f:rint", "f:rintf", "f:nearbyint", "f:nearbyintf",
+    "f:lround", "f:lroundf", "f:llround", "f:lrint", "f:lrintf", "f:fabs", "f:fabsf", "f:fmin", "f:fmax",
+    "f:fminf", "f:fmaxf", "f:fma", "f:fmaf", "f:copysign", "f:copysignf", "f:ldexp", "f:ldexpf", "f:scalbn",
+    "f:remainder", "f:erf", "f:erfc", "f:tgamma", "f:lgamma", "f:__sincos_stret", "f:__exp10", "f:__exp10f",
+    NULL };
+static int pure_kind(const char *name) {   // 0 not pure, 1 pure, 2 pure and uses the FP environment
+    if (!name) return 0;
+    for (int i = 0; g_pure_names[i]; i++) {
+        const char *p = g_pure_names[i]; int f = !strncmp(p, "f:", 2);
+        if (!strcmp(f ? p + 2 : p, name)) return f ? 2 : 1;
+    }
+    return 0;
+}
+
+// A function whose parameters and result are all scalars gets a call plan (HostPlan): calls to it
+// skip the generic path's argument scan and guest stack copy (see plan_call). Not for anything
+// Swift (except the C-convention runtime entry points, swift_*), C++ or special.
+static int set_plan(uint64_t a, Sig *sg, const char *name) {
+    HostPlan hp;
+    if (!abi_host_plan(sg, &hp) || image_for_addr(a)) return 0;
+    if (host_fn_is_swift(a) && strncmp(name, "swift_", 6)) return 0;
     Special *s = special_slot(a, 1);
-    if (s->fn || s->sig || s->cxx || s->ret_this || s->swift) return;
-    s->plan = plan; if (!s->name) s->name = name;
+    if (s->fn || s->sig || s->cxx || s->ret_this || s->swift) return 0;
+    if (s->plan) return 1;
+    int pk = pure_kind(name);
+    if (pk && !hp.nstk && hp.nflt <= 8 && hp.nint <= 6) { hp.pure = 1; hp.fp = pk == 2; hp.chk = 0; }   // its pointers are data
+    hp.fn = a;
+    if (!hp.nstk) hp.stub = plan_stub(a, &hp);
+    HostPlan *p = malloc(sizeof *p); *p = hp;
+    __atomic_store_n(&s->plan, p, __ATOMIC_RELEASE);
+    if (!s->name) s->name = name;
+    return 1;
+}
+const HostPlan *bridge_host_plan(uint64_t fn) {   // the plan translated code may use for fn, or NULL
+    if (g_log_calls) return NULL;
+    Special *s = special_slot(fn, 0);
+    if (!s || s->fn || s->sig) return NULL;
+    return __atomic_load_n(&s->plan, __ATOMIC_ACQUIRE);
 }
 
 // Attach what calling the host function at `a` needs: ctor/dtor `this` return,
@@ -1861,8 +2156,9 @@ static void annotate_host_fn(uint64_t a, const char *name) {
             Sig *sg = sig_parse(cs->types);
             // variadic: arm64 passes the variable part on the stack, x86_64 in registers
             // (getters with T ** parameters too: a guest function they hand back is mapped back)
-            if (cs->nfixed >= 0 || abi_needs_marshal(sg) || (strstr(name, "Get") && abi_has_outptr(sg))) { Special *s = special_slot(a, 1); s->sig = sg; s->nfixed = cs->nfixed; if (!s->name) s->name = cs->name; }
-            else set_plan(a, sg, cs->name);
+            int full = cs->nfixed >= 0 || (strstr(name, "Get") && abi_has_outptr(sg));
+            if (!full && set_plan(a, sg, cs->name)) { }
+            else if (full || abi_needs_marshal(sg)) { Special *s = special_slot(a, 1); s->sig = sg; s->nfixed = cs->nfixed; if (!s->name) s->name = cs->name; }
         } else {
             const char *ty = csimple_find(name);
             if (ty) set_plan(a, sig_parse(ty), name);
@@ -2396,6 +2692,8 @@ static void fork_parent(void) { pthread_mutex_unlock(&tlv_lock); pthread_mutex_u
 static void fork_child(void) { pthread_mutex_init(&stub_lock, NULL); pthread_mutex_init(&site_lock, NULL); pthread_mutex_init(&tlv_lock, NULL); }
 void bridge_init(void) {
     pthread_atfork(fork_prepare, fork_parent, fork_child);
+    tlv_key_init();
+    hstat_init();
     fake_region = mmap(NULL, 1 << 22, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     fake_next = 16;
     A64_MAGIC_RET = (uint64_t)fake_region;

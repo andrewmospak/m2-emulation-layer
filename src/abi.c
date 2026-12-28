@@ -22,6 +22,7 @@ typedef struct {
     struct Sig *cb;         // function pointer with a known signature (^?<sig>, hostsigs.inc)
     int outptr;             // a pointer to a pointer (^^...): may receive a function pointer
     int ptr;                // any pointer (data, string, function, block, object)
+    int dptr;               // a pointer to plain data (^c, ^i, ^{...}, ...): never guest code or a block
 } AType;
 struct Sig { AType ret; int nargs; AType arg[32]; int unsupported; };
 
@@ -89,6 +90,7 @@ static const char *parse_type(const char *p, AType *t) {
     case '^':
         scalar(t, K_INT, 8, 0); t->ptr = 1; p++;
         if (*p == '^') t->outptr = 1;
+        if (*p && strchr("cCsSiIlLqQfdB{([", *p)) t->dptr = 1;
         if (*p == '?') {
             p++;
             if (*p == '<') {   // ^?<sig>: a callback whose signature is known
@@ -211,6 +213,58 @@ int abi_simple_plan(const Sig *s) {
     }
     if (ni > 6 || nf > 8) return 0;
     return 1 | ni << 1 | mask << 4;
+}
+// See HostPlan (a64.h). Integer parameters k < 6 and FP parameters k < 8 are in the same register
+// on both sides; the rest become host stack words in parameter order (System V), taken from guest
+// x6/x7 or from the guest stack (integer parameters from the ninth on, FP from the ninth on).
+static uint64_t align_up(uint64_t v, uint64_t a);
+int abi_host_plan(const Sig *s, HostPlan *p) {
+    if (!s || s->unsupported) return 0;
+    memset(p, 0, sizeof *p);
+    const AType *r = &s->ret;
+    if (r->unsupported || r->valist) return 0;
+    switch (r->kind) {
+    case K_VOID: p->ret = PR_VOID; break;
+    case K_FLT: p->ret = PR_F32; break;
+    case K_DBL: p->ret = PR_F64; break;
+    case K_INT:
+        if (r->size == 8) p->ret = r->ptr && !r->dptr ? PR_PTR : PR_I64;
+        else if (r->size == 4) p->ret = r->sign ? PR_I32S : PR_I32U;
+        else if (r->size == 2) p->ret = r->sign ? PR_I16S : PR_I16U;
+        else if (r->size == 1) p->ret = r->sign ? PR_I8S : PR_I8U;
+        else return 0;
+        break;
+    default: return 0;
+    }
+    int ni = 0, nf = 0; uint64_t goff = 0;
+    for (int i = 0; i < s->nargs; i++) {
+        const AType *t = &s->arg[i];
+        if (t->unsupported || t->valist || t->complex) return 0;
+        if (t->cb && abi_needs_marshal(t->cb)) return 0;
+        int chk = t->kind == K_INT && t->ptr && !t->dptr;
+        if (t->kind == K_INT && t->size <= 8 && t->size > 0) {
+            int k = ni++;
+            if (k < 6) { if (chk) p->chk |= 1 << k; continue; }
+            if (p->nstk >= 16) return 0;
+            if (k < 8) p->stk[p->nstk] = (typeof(p->stk[0])){ PS_X, 8, 0, (uint8_t)chk, (uint16_t)k };
+            else {
+                goff = align_up(goff, t->size);
+                p->stk[p->nstk] = (typeof(p->stk[0])){ PS_STK, (uint8_t)t->size, (uint8_t)t->sign, (uint8_t)chk, (uint16_t)goff };
+                goff += t->size;
+            }
+            p->nstk++;
+        } else if (t->kind == K_FLT || t->kind == K_DBL) {
+            int k = nf++;
+            if (k < 8) continue;
+            if (p->nstk >= 16) return 0;
+            goff = align_up(goff, t->size);
+            p->stk[p->nstk++] = (typeof(p->stk[0])){ PS_STK, (uint8_t)t->size, 0, 0, (uint16_t)goff };
+            goff += t->size;
+        } else return 0;
+        if (goff > 4096) return 0;
+    }
+    p->nint = (uint8_t)ni; p->nflt = (uint8_t)nf;
+    return 1;
 }
 int abi_has_outptr(const Sig *s) {   // a T ** parameter (a getter may store a function pointer there)
     for (int i = 0; i < s->nargs; i++) if (s->arg[i].outptr) return 1;

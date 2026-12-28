@@ -96,6 +96,37 @@ uint64_t abi_host_stub(uint64_t guest_fn, const Sig *sig);           // native-c
 int abi_needs_marshal(const Sig *sig);      // false if generic register mapping is exact
 int abi_has_outptr(const Sig *sig);         // has a T ** parameter
 int abi_simple_plan(const Sig *sig);        // scalars in registers only: see abi.c (0: no)
+// A compiled call plan for a host function whose parameters and result are scalars (built once
+// per function, at bind time, from its signature): the generic marshalling is skipped. Guest
+// x0-x5 and d0-d7 map one to one onto rdi..r9 and xmm0-7; what overflows (guest x6/x7, d8+, or
+// the guest stack, which Apple packs by natural alignment) becomes host stack words.
+enum { PR_VOID, PR_I64, PR_I32S, PR_I32U, PR_I16S, PR_I16U, PR_I8S, PR_I8U, PR_F32, PR_F64, PR_PTR };
+enum { PS_X, PS_V, PS_STK };          // HostPlan.stk[].src: guest x register, V register (low 64), guest stack offset
+typedef struct HostPlan {
+    uint8_t ret;           // PR_*
+    uint8_t nstk;          // host stack words (at most 16)
+    uint8_t nint, nflt;    // integer / FP parameters (all of them)
+    uint8_t chk;           // bit k: guest x register k (k < 6) holds a pointer that may be guest code or a block
+    uint8_t pure;          // callable straight from translated code: a libSystem function that never calls
+                           // back, never throws and has no pointer to check (bridge.c: g_pure_names)
+    uint8_t fp;            // pure and uses the FP environment (rounding mode): a64_fp_sync needed first
+    struct { uint8_t src, size, sign, chk; uint16_t off; } stk[16];
+    uint64_t fn;           // the host function
+    void *stub;            // no stack words: generated entry, called as stub(CPU *): loads the argument
+                           // registers from the CPU struct and jumps to fn (a64_plan_entry calls it)
+} HostPlan;
+int a64_plan_entry(CPU *c, const HostPlan *p);     // exc.m: call through p->stub; 1 if pc was redirected (exception)
+void bridge_plan_args(CPU *c, const HostPlan *p);  // convert p->chk's argument registers in place (guest code -> stub)
+void bridge_plan_arg(CPU *c, int i);               // the same for x_i
+// Could v be guest code, a guest block or other guest image data (inside the hull of the guest
+// images), or on the guest stack? If not, no argument conversion is needed. (bridge.c)
+extern uint64_t a64_hull_lo, a64_hull_hi; extern int a64_hull_n, g_nimages;
+void a64_hull_update(void);
+static inline int a64_maybe_guest_ptr(CPU *c, uint64_t v) {
+    if (__builtin_expect(__atomic_load_n(&a64_hull_n, __ATOMIC_ACQUIRE) != g_nimages, 0)) a64_hull_update();
+    return v - a64_hull_lo < a64_hull_hi - a64_hull_lo || v - c->stack_lo <= c->stack_hi - c->stack_lo;
+}
+int abi_host_plan(const Sig *sig, HostPlan *p);   // 1 and *p filled if sig can be called with a plan
 const char *csimple_find(const char *name);  // csimple.inc types of a plain C function
 void abi_init(void);
 extern const struct CSig { const char *name, *types; int nfixed; int fmt; } g_csigs[];  // fmt: hostsigs.inc printf/scanf kinds
@@ -108,6 +139,8 @@ extern __thread A64Tls a64_tls;
 #define cur_cpu (a64_tls.cpu)
 void bridge_init(void);
 int bridge_host_call(CPU *c, uint64_t fn);   // 1: pc was redirected into guest code
+const HostPlan *bridge_host_plan(uint64_t fn);   // fn's call plan, if translated code may use it (NULL: call bridge_host_call)
+extern int a64_fpcr_touched;                  // simd.c: nonzero once the guest used a non-default FP mode (a64_fp_sync needed)
 uint64_t bridge_prepare_ptr(uint64_t v);
 uint64_t bridge_prepare_arg(CPU *c, uint64_t v);   // the same for an argument of a call c makes (fast for non-pointers)
 const struct CSig *csig_find(const char *name);
@@ -122,6 +155,7 @@ uint64_t guest_symbol(const char *mangled);   // export of any loaded guest imag
 uint64_t guest_symbol_global(const char *mangled);   // the same, skipping images dlopened RTLD_LOCAL
 void a64_hostcall_safe(void *fn, HostCtx *ctx); // a64_hostcall that catches native ObjC/C++ exceptions
 int exc_take_pending(CPU *c);                  // start unwinding a caught native exception in the guest
+extern int a64_any_pending;                    // exc.m: nonzero while a caught native exception waits on some thread
 void exc_register(void (*reg)(const char *name, void (*fn)(CPU *)));
 void guest_invoke(CPU *c, uint64_t fn, GuestArgs *a);
 uint64_t guest_call4(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);

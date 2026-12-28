@@ -513,12 +513,44 @@ static uint64_t guest_imp(uint64_t imp) {
 
 static void zero_ret(CPU *c) { c->x[0] = c->x[1] = 0; for (int i = 0; i < 4; i++) memset(&c->vr[i], 0, 16); }
 
-// returns 1 if the call was redirected into guest code (pc already set)
-static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, void *host_fn_stret) {
+// What a message to (class, selector) needs, keyed by the method's current IMP too: the guest
+// function behind the IMP (0: native) and the method's signature entry. The IMP is looked up on
+// every send (class_getMethodImplementation: the runtime's own cache, and it sees swizzling,
+// categories, method_setImplementation, +initialize and resolveInstanceMethod), so an entry is
+// never stale; it saves guest_imp's image scan and method_ent's table probe. Entries are written
+// under a sequence count (odd while being written); a reader that sees it change ignores the entry.
+typedef struct { uint64_t seq; Class cls; SEL sel; IMP imp; uint64_t g; const SigEnt *e; } SendEnt;
+#define SENDC_N 4096
+static SendEnt sendc[SENDC_N];
+static inline int sendc_get(Class cls, SEL sel, IMP imp, uint64_t *g, const SigEnt **e) {
+    SendEnt *m = &sendc[((((uint64_t)cls >> 3) * 31) ^ ((uint64_t)sel >> 3)) * 0x9E3779B97F4A7C15ull >> 52];
+    uint64_t s1 = __atomic_load_n(&m->seq, __ATOMIC_ACQUIRE);
+    if (s1 & 1 || m->cls != cls || m->sel != sel || m->imp != imp) return 0;
+    *g = m->g; *e = m->e;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&m->seq, __ATOMIC_RELAXED) == s1;
+}
+static void sendc_put(Class cls, SEL sel, IMP imp, uint64_t g, const SigEnt *e) {
+    SendEnt *m = &sendc[((((uint64_t)cls >> 3) * 31) ^ ((uint64_t)sel >> 3)) * 0x9E3779B97F4A7C15ull >> 52];
+    uint64_t s1 = __atomic_load_n(&m->seq, __ATOMIC_RELAXED);
+    if ((s1 & 1) || !__atomic_compare_exchange_n(&m->seq, &s1, s1 + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    m->cls = cls; m->sel = sel; m->imp = imp; m->g = g; m->e = e;
+    __atomic_store_n(&m->seq, s1 + 2, __ATOMIC_RELEASE);
+}
+
+// returns 1 if the call was redirected into guest code (pc already set).
+// direct: host_fn is objc_msgSend itself (x0 is the receiver), so the IMP may be called directly.
+static int send_common_ex(CPU *c, id self, SEL sel, Class lookup, void *host_fn, void *host_fn_stret, int direct) {
     IMP imp = class_getMethodImplementation(lookup, sel);
-    uint64_t g = guest_imp((uint64_t)imp);
+    uint64_t g; const SigEnt *e;
+    if (!sendc_get(lookup, sel, imp, &g, &e)) {
+        g = guest_imp((uint64_t)imp);
+        e = g ? NULL : method_ent(lookup, sel);
+        sendc_put(lookup, sel, imp, g, e);
+    }
     if (g) { c->x[0] = (uint64_t)self; c->pc = g; return 1; }   // guest method: run it directly
-    const SigEnt *e = method_ent(lookup, sel);
+    // calling the IMP is what objc_msgSend would do after its lookup (_objc_msgForward included)
+    if (direct && !e->vari && !e->sig) host_fn = (void *)imp;
     if (e->vari && handle_variadic(c, self, sel)) return 0;
     Sig *s = e->sig;
     if (!s) { // generic register mapping is exact
@@ -539,6 +571,9 @@ static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, vo
     }
     abi_call_host(c, (uint64_t)(abi_sig_ret_in_memory(s) ? host_fn_stret : host_fn), s, -1);
     return 0;
+}
+static int send_common(CPU *c, id self, SEL sel, Class lookup, void *host_fn, void *host_fn_stret) {
+    return send_common_ex(c, self, sel, lookup, host_fn, host_fn_stret, 0);
 }
 
 // A64RUN_LOG_OBJC=1: print every message the guest sends (receiver class, selector, guest or native)
@@ -571,7 +606,7 @@ static void h_objc_msgSend(CPU *c) {
         if (g_log_objc && self) log_send(c, self, sel, object_getClass(self), "");
     }
     if (!self) { zero_ret(c); return; }
-    send_common(c, self, sel, object_getClass(self), (void *)objc_msgSend, (void *)objc_msgSend_stret);
+    send_common_ex(c, self, sel, object_getClass(self), (void *)objc_msgSend, (void *)objc_msgSend_stret, 1);
 }
 
 struct gsuper { id receiver; Class cls; };

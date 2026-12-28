@@ -60,7 +60,8 @@ _a64_hostcall:
     .cfi_endproc
 
 # Entry for native code calling a guest (arm64) function through a generated
-# stub. The stub puts the guest address in %r11.
+# stub. The stub puts the guest address in %r11 and whether it takes an sret
+# pointer (bridge.c guest_fn_takes_sret) in %r10.
 #   frame: ints[6] @0, xmm[8] @48, caller stack words[8] @112
     .globl _a64_cb_entry
     .p2align 4
@@ -100,6 +101,7 @@ _a64_cb_entry:
     movq    %rax, 168(%rsp)
     movq    %r11, %rdi
     movq    %rsp, %rsi
+    movq    %r10, %rdx
     callq   _a64_callback
     movq    0(%rsp), %rax
     movq    8(%rsp), %rdx

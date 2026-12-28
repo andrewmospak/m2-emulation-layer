@@ -73,7 +73,8 @@ static void fpsr_fold(CPU *c) {
     uint16_t sw; __asm__ volatile("fnstsw %0" : "=m"(sw));
     if (sw & 0x3d) { c->fpsr |= mx_fpsr(sw & 0x3d, 0); __asm__ volatile("fnclex"); }
 }
-static int fpcr_touched = 1;   // 1 at start: the first sync also drops flags the host raised before the guest ran
+int a64_fpcr_touched = 1;   // 1 at start: the first sync also drops flags the host raised before the guest ran
+#define fpcr_touched a64_fpcr_touched
 static __thread uint32_t fpcr_applied;
 static void fp_sync_slow(CPU *c) {
     static const uint32_t rc[4] = { 0x0000, 0x4000, 0x2000, 0x6000 }; // RN, RP, RM, RZ

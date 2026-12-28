@@ -18,7 +18,8 @@ static __thread id pending_exc;
 static __thread int pending_cxx;
 // pending exceptions on any thread: exc_take_pending, which runs after every host call, looks at
 // the thread-local state (a _tlv_get_addr call) only when this is nonzero
-static int g_any_pending;
+int a64_any_pending;
+#define g_any_pending a64_any_pending
 static void note_pending(void) { __atomic_add_fetch(&g_any_pending, 1, __ATOMIC_RELAXED); }
 
 void a64_hostcall_safe(void *fn, HostCtx *ctx) {
@@ -46,6 +47,46 @@ void a64_hostcall_swift_safe(void *fn, HostCtx *ctx) {
     } @catch (...) {
         pending_cxx = 1; note_pending();
     }
+}
+
+// A host function with a call plan (bridge.c set_plan): p->stub loads the argument registers from
+// the CPU struct and jumps to the function, which returns here. Native exceptions are caught as
+// a64_hostcall_safe catches them. Returns 1 if pc was redirected (the exception is being thrown in
+// the guest).
+typedef struct { uint64_t a, d; } A64R2;
+int a64_plan_entry(CPU *c, const HostPlan *p) {
+    if (__builtin_expect((c->fpcr & A64_FPCR_HOST) | a64_fpcr_touched, 0)) a64_fp_sync(c);
+    if (__builtin_expect(p->chk, 0))
+        for (int i = 0; i < 6; i++) if ((p->chk >> i & 1) && a64_maybe_guest_ptr(c, c->x[i])) bridge_plan_arg(c, i);
+    CPU *volatile vc = c;
+    @try {
+        switch (p->ret) {
+        case PR_VOID: ((void (*)(CPU *))p->stub)(c); break;
+        case PR_F64: { double d = ((double (*)(CPU *))p->stub)(c); memset(&c->vr[0], 0, 16); memcpy(&c->vr[0].d[0], &d, 8); break; }
+        case PR_F32: { float f = ((float (*)(CPU *))p->stub)(c); memset(&c->vr[0], 0, 16); memcpy(&c->vr[0].s[0], &f, 4); break; }
+        default: {
+            A64R2 r = ((A64R2 (*)(CPU *))p->stub)(c);
+            uint64_t v = r.a;
+            switch (p->ret) {
+            case PR_PTR: { uint64_t g = bridge_guest_for_stub(v); if (g) v = g; break; }   // a guest function handed back
+            case PR_I32S: v = (uint64_t)(int64_t)(int32_t)v; break;
+            case PR_I32U: v = (uint32_t)v; break;
+            case PR_I16S: v = (uint64_t)(int64_t)(int16_t)v; break;
+            case PR_I16U: v = (uint16_t)v; break;
+            case PR_I8S: v = (uint64_t)(int64_t)(int8_t)v; break;
+            case PR_I8U: v = (uint8_t)v; break;
+            default: break;
+            }
+            c->x[0] = v; c->x[1] = r.d;
+        } }
+    } @catch (id e) {
+        pending_exc = [e retain]; note_pending();
+        CPU *x = vc; x->x[0] = x->x[1] = 0; memset(&x->vr[0], 0, 16);
+    } @catch (...) {
+        pending_cxx = 1; note_pending();
+    }
+    if (__builtin_expect(__atomic_load_n(&g_any_pending, __ATOMIC_RELAXED), 0) && exc_take_pending(vc)) return 1;
+    return 0;
 }
 
 // --------------------------------------------------------------- guest-side exception objects

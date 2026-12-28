@@ -111,6 +111,7 @@ int g_jit_hot = 2;                 // a block start is interpreted this many tim
 #define HOT_BITS 20
 static uint8_t g_hot[1 << HOT_BITS]; // per block start (hashed like hslot): times it was interpreted
 static int g_stats;
+static int g_direct = 1, g_thunks = 1;   // A64RUN_JIT_NODIRECT=1 / A64RUN_JIT_NOTHUNKS=1 turn the host-call shortcuts off
 static uint64_t g_ntrans, g_ninsn_tr, g_nhelper;
 
 // ================================================================ x86-64 encoder
@@ -598,9 +599,13 @@ static void jcc_exit(Em *e, int cc, uint64_t target) {
 // target (a cell in the slot area, away from the code): a site with one usual target (most
 // returns) costs a compare and a well-predicted jump. Otherwise the hash table's primary slot.
 static const struct { uint64_t pc; void *code; } g_nocell = { ~0ull, NULL };   // matches no pc
+static void ind_tail(Em *e);
 static void exit_indirect(Em *e) {
     flags_read();
     flush_regs(e);
+    ind_tail(e);
+}
+static void ind_tail(Em *e) {
     mov_mr(e, 1, MC(OFF_PC), RAX);
     uint64_t *cell = g_slot_ptr < g_slot_end ? g_slot_ptr++ : NULL;
     if (!cell) { g_fail = 1; return; }
@@ -805,12 +810,131 @@ static int tr_dpimm(Em *e, int *hf, uint32_t in, uint64_t pc) {
     return -1;
 }
 
+// ================================================================ host calls
+// A guest call into a native function normally leaves translated code: the dispatcher (jit_run)
+// sees a pc outside guest code and calls bridge_host_call. Two shortcuts keep it inside:
+// - Host thunks: once the dispatcher has called a host function a few times, the function's
+//   address gets an entry in the block table whose code is a thunk: it makes the call and goes on
+//   at x30 like a return. Indirect branches (the BR x16 of an import stub, BLR to a function
+//   pointer) find it inline, as they find blocks.
+// - Direct calls: a BL (or B, a tail call) to an import stub (adrp x16; ldr x16, [x16, #off];
+//   br x16) whose pointer is bound to a host function is translated into the call itself: the
+//   pointer is loaded and compared at run time (a rebinding takes the stub path), x30 and x16 are
+//   set as the stub would leave them, the cached registers the block changed are stored, and the
+//   call goes to bridge_host_call - or, for the pure functions with a call plan (bridge.c), straight
+//   to the native function with the arguments loaded from the CPU struct. After it the block exits
+//   to pc + 4 (chained), or to x30 if a special function changed it.
+// In both, the CPU struct holds the guest state for the whole call (a window for jit_fix_pc), so
+// signals, faults in native code, callbacks into guest code (nested levels run on their own CPU
+// structs and host frames), native exceptions (caught in bridge_host_call, which redirects pc:
+// the code then leaves through g_exit_nolink) and thread switches see what they would see with the
+// dispatcher. The pure functions never throw or call back, so they need no exception frame.
+static const int g_argreg[6] = { RDI, RSI, RDX, RCX, R8, R9 };
+static uint64_t g_nthunk_made, g_ndirect_sites;
+// The call: CPU struct current, c->pc = fn. Falls through when the guest goes on at x30.
+static void emit_host_body(Em *e, uint64_t fn) {
+    const HostPlan *hp = bridge_host_plan(fn);
+    uint8_t *jgen = NULL;
+    if (hp && hp->pure) {
+        if (hp->fp) {                                         // guest FP mode not the default: generic
+            op_m(e, 0, 0, 0x8B, RAX, MC(OFF_FPCR), 0);        // mov eax, [fpcr]
+            alu_ri(e, 0, A_AND, RAX, (int32_t)A64_FPCR_HOST);
+            mov_ri(e, RCX, (uint64_t)&a64_fpcr_touched);
+            alu_rm(e, 0, A_OR, RAX, MB(RCX, 0));
+            jgen = jcc32(e, CC_NE);
+        }
+        for (int k = 0; k < hp->nint; k++) mov_rm(e, 1, g_argreg[k], MX(k));
+        for (int k = 0; k < hp->nflt; k++) movq_xm(e, k, MC(OFF_VR(k)));
+        mov_ri(e, RAX, fn); op_r(e, 0, 0, 0xFF, 2, RAX, 0);   // call rax
+        switch (hp->ret) {
+        case PR_VOID: break;
+        case PR_F64: movq_mx(e, MC(OFF_VR(0)), 0); mov_mi64z(e, MC(OFF_VR(0) + 8)); break;
+        case PR_F32: movd_mx(e, MC(OFF_VR(0)), 0); op_m(e, 0, 0, 0xC7, 0, MC(OFF_VR(0) + 4), 0); D(e, 0); mov_mi64z(e, MC(OFF_VR(0) + 8)); break;
+        default:
+            switch (hp->ret) {
+            case PR_I32S: movsxd_rr(e, RAX, RAX); break;
+            case PR_I32U: mov_rr(e, 0, RAX, RAX); break;
+            case PR_I16S: movsx_rr16(e, 1, RAX, RAX); break;
+            case PR_I16U: op_r(e, 0, 0, 0x0FB7, RAX, RAX, 0); break;
+            case PR_I8S: movsx_rr8(e, 1, RAX, RAX); break;
+            case PR_I8U: op_r(e, 0, 0, 0x0FB6, RAX, RAX, 1); break;
+            default: break;
+            }
+            mov_mr(e, 1, MX(0), RAX);
+        }
+        if (!jgen) return;
+        uint8_t *jdone = jmp32(e);
+        patch(jgen, e->p);
+        mov_rr(e, 1, RDI, RBX); mov_ri(e, RSI, fn); call_abs(e, (void *)bridge_host_call);
+        test_rr(e, 0, RAX, RAX);
+        uint8_t *jr = jcc32(e, CC_NE);                         // pc redirected (an exception)
+        patch(jdone, e->p);
+        uint8_t *jok = jmp32(e);
+        patch(jr, e->p);
+        mov_rm(e, 1, RAX, MC(OFF_PC)); ind_tail(e);
+        patch(jok, e->p);
+        return;
+    }
+    if (hp && hp->stub) { mov_rr(e, 1, RDI, RBX); mov_ri(e, RSI, (uint64_t)hp); call_abs(e, (void *)a64_plan_entry); }
+    else { mov_rr(e, 1, RDI, RBX); mov_ri(e, RSI, fn); call_abs(e, (void *)bridge_host_call); }
+    test_rr(e, 0, RAX, RAX);
+    uint8_t *jr = jcc32(e, CC_E);
+    // pc redirected: a guest method (objc_msgSend), our own stub, a longjmp or an exception
+    // unwinding. Go there as an indirect branch does (this site's last target is checked first).
+    mov_rm(e, 1, RAX, MC(OFF_PC)); ind_tail(e);
+    patch(jr, e->p);
+}
+// The import stub at t: the address of its pointer (adrp x16, page; ldr x16, [x16, #off]; br x16),
+// and the host function it is bound to now. 0 if t is not such a stub or not bound to host code.
+static int host_stub_target(uint64_t t, uint64_t *got, uint64_t *fn) {
+    Image *im = image_for_code(t);
+    if (!im || t < im->text_lo || t + 12 > im->text_hi || (t & 3)) return 0;
+    const uint32_t *p = (const uint32_t *)t;
+    if ((p[0] & 0x9f00001f) != 0x90000010 || (p[1] & 0xffc003ff) != 0xf9400210 || p[2] != 0xd61f0200) return 0;
+    uint64_t imm = ((uint64_t)BITS(p[0], 23, 5) << 2) | BITS(p[0], 30, 29);
+    uint64_t a = (t & ~0xfffull) + (sext(imm, 21) << 12) + BITS(p[1], 21, 10) * 8;
+    if (!image_for_addr(a)) return 0;
+    uint64_t v = __atomic_load_n((uint64_t *)a, __ATOMIC_RELAXED);
+    if (!v || v == A64_MAGIC_RET || image_for_code(v) || bridge_guest_for_stub(v)) return 0;
+    *got = a; *fn = v;
+    return 1;
+}
+static void emit_direct_host(Em *e, uint64_t t, uint64_t got, uint64_t fn, int link, uint64_t pc) {
+    flags_read();
+    mov_ri(e, RAX, got); mov_rm(e, 1, RAX, MB(RAX, 0));
+    mov_ri(e, RCX, fn); alu_rr(e, 1, A_CMP, RAX, RCX);
+    uint8_t *j = jcc32(e, CC_E);
+    exit_direct(e, t);                                          // rebound since: through the stub
+    patch(j, e->p);
+    stx(e, RCX, 16);                                            // x16 as the stub leaves it
+    flush_regs(e);
+    uint32_t sd = g_dirty, svd = g_vdirty;
+    g_dirty = g_vdirty = 0;                                     // from here on the CPU struct is current
+    uint8_t *w = e->p;
+    mov_mr(e, 1, MC(OFF_PC), RCX);
+    const HostPlan *hp = bridge_host_plan(fn);
+    emit_host_body(e, fn);
+    if (!link) { mov_rm(e, 1, RAX, MX(30)); exit_indirect(e); }
+    else if (hp && hp->pure && !hp->fp) exit_direct(e, pc + 4);
+    else {                                                      // a special function may have changed x30
+        mov_rm(e, 1, RAX, MX(30)); mov_ri(e, RCX, pc + 4); alu_rr(e, 1, A_CMP, RAX, RCX);
+        uint8_t *jn = jcc32(e, CC_NE);
+        exit_direct(e, pc + 4);
+        patch(jn, e->p);
+        exit_indirect(e);
+    }
+    win_add(w, e->p);
+    g_dirty = sd; g_vdirty = svd;
+    if (g_pass == 2) g_ndirect_sites++;
+}
+
 static int tr_branch(Em *e, int hf_in, uint32_t in, uint64_t pc) {
     uint32_t top6 = in >> 26;
     if (top6 == 0x05 || top6 == 0x25) {                                   // B, BL
-        uint64_t t = pc + sext(BITS(in, 25, 0) << 2, 28);
+        uint64_t t = pc + sext(BITS(in, 25, 0) << 2, 28), got, fn;
         if (top6 == 0x25) { mov_ri(e, RAX, pc + 4); stx(e, RAX, 30); }
-        exit_direct(e, t);
+        if (g_direct && host_stub_target(t, &got, &fn)) emit_direct_host(e, t, got, fn, top6 == 0x25, pc);
+        else exit_direct(e, t);
         return 1;
     }
     if ((in >> 24) == 0x54) {                                           // B.cond, BC.cond (the hinted form runs the same)
@@ -2320,6 +2444,38 @@ static uint8_t *translate_locked(uint64_t pc, Image *im) {
     return code;
 }
 
+// Host thunks (see "host calls"): the block table entry for a host function's address.
+#define MAX_THUNKS 65536
+static uint32_t g_thunk_hidx[MAX_THUNKS], g_nthunks;
+static uint8_t *host_thunk(uint64_t fn) {
+    uint8_t *code = hlookup(fn);
+    if (code) return code;
+    if ((size_t)(g_code_end - g_code_ptr) < BLOCK_ROOM || g_hcount >= HSIZE / 2 || g_slot_end - g_slot_ptr < 4 ||
+        g_nthunks >= MAX_THUNKS) return NULL;
+    code = g_code_ptr;
+    Em e = { code };
+    uint32_t sd = g_dirty, svd = g_vdirty; int sp = g_pass;
+    g_dirty = g_vdirty = 0; g_pass = 2;
+    emit_host_body(&e, fn);
+    mov_rm(&e, 1, RAX, MX(30));
+    ind_tail(&e);
+    g_dirty = sd; g_vdirty = svd; g_pass = sp;
+    g_code_ptr = (uint8_t *)(((uintptr_t)e.p + 15) & ~(uintptr_t)15);
+    g_thunk_hidx[g_nthunks++] = hinsert(fn, code);
+    g_nthunk_made++;
+    return code;
+}
+static uint8_t *host_thunk_locked(uint64_t fn) {
+    t_translating = 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    sigset_t old; jit_lock(&old);
+    uint8_t *code = host_thunk(fn);
+    jit_unlock(&old);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    t_translating = 0;
+    return code;
+}
+
 // fork() while another thread translates would leave g_lock locked in the child.
 static int g_fork_locked;
 static void jit_fork_prepare(void) { g_fork_locked = !t_translating; if (g_fork_locked) pthread_mutex_lock(&g_lock); }
@@ -2378,6 +2534,8 @@ static void report_stats(void) {
     fprintf(stderr, "a64run jit: %llu blocks, %llu guest instructions, %llu helper calls, %zu KiB code, %zu KiB slots\n",
             (unsigned long long)g_ntrans, (unsigned long long)g_ninsn_tr, (unsigned long long)g_nhelper,
             (size_t)(g_code_ptr - g_code) >> 10, (size_t)((uint8_t *)g_slot_ptr - (uint8_t *)g_slots) >> 10);
+    fprintf(stderr, "a64run jit: %llu direct host call sites, %llu host thunks\n",
+            (unsigned long long)g_ndirect_sites, (unsigned long long)g_nthunk_made);
 }
 
 static void jit_init(void) {
@@ -2429,6 +2587,8 @@ static void jit_init(void) {
     if (ck && atol(ck) > 0 && (uint64_t)atol(ck) < (CODE_SIZE >> 10)) g_code_end = g_code_ptr + BLOCK_ROOM + ((uint64_t)atol(ck) << 10);
     g_stats = getenv("A64RUN_JITSTATS") != NULL || getenv("A64RUN_JIT_STATS") != NULL;
     g_nocache = getenv("A64RUN_JIT_NOREGS") != NULL;
+    g_direct = getenv("A64RUN_JIT_NODIRECT") == NULL;
+    g_thunks = getenv("A64RUN_JIT_NOTHUNKS") == NULL;
     if (getenv("A64RUN_JIT_HOT")) g_jit_hot = atoi(getenv("A64RUN_JIT_HOT"));
     if (g_jit_hot < 0) g_jit_hot = 0;
     if (g_jit_hot > 250) g_jit_hot = 250;
@@ -2458,9 +2618,17 @@ int jit_run(CPU *c) {
         if (!code) {
             Image *im = image_for_code(pc);
             if (!im) {
-                if (!bridge_host_call(c, pc)) c->pc = c->x[30];
-                link = NULL;
-                continue;
+                // a host function called often enough gets a thunk (see "host calls")
+                if (g_thunks && pc && !t_translating && !__atomic_load_n(&g_full, __ATOMIC_RELAXED)) {
+                    if (*hc >= g_jit_hot) code = host_thunk_locked(pc);
+                    else (*hc)++;
+                }
+                if (!code) {
+                    if (!bridge_host_call(c, pc)) c->pc = c->x[30];
+                    link = NULL;
+                    continue;
+                }
+                goto enter;
             }
             // Run-once code is cheaper to interpret than to translate: a block start is translated
             // once it was reached g_jit_hot times. (A signal handler running during a translation
@@ -2471,6 +2639,7 @@ int jit_run(CPU *c) {
             }
             if (!code) { a64_interp_block(c); link = NULL; continue; }
         }
+    enter:
         if (link) __atomic_store_n(link, (uint64_t)code, __ATOMIC_RELEASE);
         link = g_enter(c, code);
         if (__builtin_expect((uintptr_t)link == 1, 0)) { a64_interp_block(c); link = NULL; }   // FP deopt (tr_fp)
@@ -2482,7 +2651,8 @@ void jit_invalidate(uint64_t lo, uint64_t hi) {
     if (!g_ok) return;
     sigset_t old; jit_lock(&old);
     for (uint32_t i = 0; i < g_nblocks; i++) { g_htab[g_blist[i]->hidx].code = NULL; g_htab[g_blist[i]->hidx].pc = 0; }
-    g_nblocks = 0; g_hcount = 0; g_full = 0;
+    for (uint32_t i = 0; i < g_nthunks; i++) { g_htab[g_thunk_hidx[i]].code = NULL; g_htab[g_thunk_hidx[i]].pc = 0; }
+    g_nblocks = 0; g_hcount = 0; g_full = 0; g_nthunks = 0;
     memset(g_hot, 0, sizeof g_hot);
     g_code_ptr = (uint8_t *)(((uintptr_t)g_kpool + KPOOL_SIZE + 63) & ~(uintptr_t)63);
     g_slot_ptr = g_slots; g_meta_ptr = g_meta;

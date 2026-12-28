@@ -56,11 +56,43 @@ static const struct { const char *name, *types; } g_csimple_extra[] = {
     {"objc_autoreleasePoolPush", "*"}, {"objc_autoreleasePoolPop", "v*"},
     {"objc_alloc", "**"}, {"objc_alloc_init", "**"}, {"objc_opt_new", "**"}, {"objc_opt_self", "**"},
     {"objc_opt_class", "**"}, {"objc_opt_isKindOfClass", "B**"}, {"objc_opt_respondsToSelector", "B**"},
+    // many arguments, some on the stack (Accelerate is not among the generator's frameworks)
+    {"cblas_dgemm", "viiiiiid^di^did^di"}, {"cblas_sgemm", "viiiiiif^fi^fif^fi"},
+    {"cblas_ddot", "di^di^di"}, {"cblas_daxpy", "vid^di^di"},
+    // the object-size-checking builtins (<secure/_string.h>): compiled code calls these directly
+    {"__memcpy_chk", "^v^v^vQQ"}, {"__memmove_chk", "^v^v^vQQ"}, {"__memset_chk", "^v^viQQ"},
+    {"__strcpy_chk", "^c^c^cQ"}, {"__stpcpy_chk", "^c^c^cQ"}, {"__strcat_chk", "^c^c^cQ"},
+    {"__strncpy_chk", "^c^c^cQQ"}, {"__stpncpy_chk", "^c^c^cQQ"}, {"__strncat_chk", "^c^c^cQQ"},
+    {"__strlcpy_chk", "Q^c^cQQ"}, {"__strlcat_chk", "Q^c^cQQ"}, {"__memccpy_chk", "^v^v^viQQ"},
+    // Swift runtime entry points with the C convention (swift/Runtime/HeapObject.h, Exclusivity.h)
+    // and plain scalar parameters: the same registers as swiftcc. Their pointers are Swift heap
+    // objects, access buffers and metadata: never guest code or blocks.
+    {"swift_retain", "^C^C"}, {"swift_release", "v^C"}, {"swift_retain_n", "^C^CI"}, {"swift_release_n", "v^CI"},
+    {"swift_nonatomic_retain", "^C^C"}, {"swift_nonatomic_release", "v^C"},
+    {"swift_tryRetain", "^C^C"}, {"swift_unownedRetain", "^C^C"}, {"swift_unownedRelease", "v^C"},
+    {"swift_unownedRetainStrong", "^C^C"}, {"swift_unownedRetainStrongAndRelease", "v^C"},
+    {"swift_bridgeObjectRetain", "^C^C"}, {"swift_bridgeObjectRelease", "v^C"},
+    {"swift_bridgeObjectRetain_n", "^C^CI"}, {"swift_bridgeObjectRelease_n", "v^CI"},
+    {"swift_unknownObjectRetain", "^C^C"}, {"swift_unknownObjectRelease", "v^C"},
+    {"swift_unknownObjectRetain_n", "^C^CI"}, {"swift_unknownObjectRelease_n", "v^CI"},
+    {"swift_isUniquelyReferenced_nonNull_native", "B^C"}, {"swift_isUniquelyReferenced_native", "B^C"},
+    {"swift_isUniquelyReferenced_nonNull", "B^C"}, {"swift_isUniquelyReferencedNonObjC_nonNull", "B^C"},
+    {"swift_isUniquelyReferenced_nonNull_bridgeObject", "B^C"}, {"swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject", "B^C"},
+    {"swift_isEscapingClosureAtFileLocation", "B^C^CiiiI"},
+    {"swift_beginAccess", "v^C^CQ^C"}, {"swift_endAccess", "v^C"},
+    {"swift_allocObject", "^C^CQQ"}, {"swift_deallocObject", "v^CQQ"}, {"swift_deallocClassInstance", "v^CQQ"},
+    {"swift_deallocUninitializedObject", "v^CQQ"}, {"swift_initStackObject", "^C^C^C"},
+    {"swift_setDeallocating", "v^C"}, {"swift_slowAlloc", "^CQQ"}, {"swift_slowDealloc", "v^CQQ"},
+    {"swift_getObjectType", "^C^C"}, {"swift_dynamicCastClass", "^C^C^C"}, {"swift_dynamicCastObjCClass", "^C^C^C"},
+    {"swift_weakInit", "^C^C^C"}, {"swift_weakAssign", "^C^C^C"}, {"swift_weakLoadStrong", "^C^C"},
+    {"swift_weakTakeStrong", "^C^C"}, {"swift_weakDestroy", "v^C"},
     {NULL, NULL} };
+// The hand-written entries above win over generated ones of the same name (they are kept where
+// they differ on purpose, e.g. a narrower pointer type than the header's).
 const char *csimple_find(const char *name) {
+    for (int i = 0; g_csimple_extra[i].name; i++) if (!strcmp(g_csimple_extra[i].name, name)) return g_csimple_extra[i].types;
     size_t n = sizeof g_csimple / sizeof *g_csimple - 1;
     const void *e = bsearch(name, g_csimple, n, sizeof *g_csimple, cmp_simple);
     if (e) return ((const char *const *)e)[1];
-    for (int i = 0; g_csimple_extra[i].name; i++) if (!strcmp(g_csimple_extra[i].name, name)) return g_csimple_extra[i].types;
     return NULL;
 }

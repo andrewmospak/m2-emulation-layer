@@ -12,7 +12,7 @@ mkdir -p "$OUT"
 CC=${CC:-clang}
 CFLAGS=${CFLAGS:-"-O1 -g -Wall -fobjc-arc -mmacosx-version-min=11.0"}
 
-CLI_TESTS="foundation_basics objc_classes"
+CLI_TESTS="foundation_basics objc_classes callplan_exc call_cache"
 GUI_TESTS="gui_hello gui_controls"
 
 want() { [ -z "$ONLY" ] && return 0; case " $ONLY " in *" $1 "*) return 0;; esac; return 1; }

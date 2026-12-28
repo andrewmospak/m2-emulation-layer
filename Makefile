@@ -19,6 +19,7 @@ build/tests/%: tests/%.c
 	clang -arch arm64 -O2 -o $@ $< -lm $(TLIBS)
 
 build/tests/gl_args: TLIBS = -framework OpenGL
+build/tests/call_edge: TLIBS = -framework CoreFoundation
 
 build/tests/%: tests/%.cpp
 	@mkdir -p build/tests
