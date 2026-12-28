@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <mach/mach_time.h>
 #include <signal.h>
 
@@ -757,6 +759,74 @@ void a64_exec_fp(CPU *c, uint32_t in, uint64_t pc) {
     if (!exec_fp_simd(c, in)) a64_fatal_insn(c, in, pc, "unimplemented FP/SIMD instruction");
 }
 
+
+// ---------------------------------------------------------------- watch points (A64RUN_WATCH)
+// A64RUN_WATCH=Image+0xOFF[,Image+0xOFF...]: each time the guest reaches one of these addresses
+// (offsets from the image's Mach-O header, as in a crash log), the registers and the frame-pointer
+// call chain are appended to A64RUN_WATCH_LOG (default ~/Library/Logs/a64run/watch.log; "-" for
+// stderr: a program's launcher may swallow its stderr), at most A64RUN_WATCH_MAX times in all (default 40). Blocks
+// starting there are interpreted (jit.c), so this costs nothing elsewhere. A diagnostic aid.
+typedef struct { char name[64]; uint64_t off; } Watch;
+static Watch g_watch[16];
+int g_nwatch;
+static int g_watch_left = 40;
+static FILE *g_wf;
+void a64_watch_init(void) {
+    const char *w = getenv("A64RUN_WATCH");
+    if (!w || !*w) return;
+    if (getenv("A64RUN_WATCH_MAX")) g_watch_left = atoi(getenv("A64RUN_WATCH_MAX"));
+    const char *lp = getenv("A64RUN_WATCH_LOG"); char lb[1024];
+    if (!lp && getenv("HOME")) { snprintf(lb, sizeof lb, "%s/Library/Logs/a64run", getenv("HOME")); mkdir(lb, 0755);
+        snprintf(lb, sizeof lb, "%s/Library/Logs/a64run/watch.log", getenv("HOME")); lp = lb; }
+    g_wf = lp && strcmp(lp, "-") ? fopen(lp, "a") : NULL;
+    if (!g_wf) g_wf = stderr;
+    fprintf(g_wf, "--- a64run pid %d watching %s\n", (int)getpid(), w); fflush(g_wf);
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", w);
+    for (char *t = strtok(buf, ", "); t && g_nwatch < 16; t = strtok(NULL, ", ")) {
+        char *plus = strrchr(t, '+'); if (!plus) continue;
+        *plus = 0; Watch *x = &g_watch[g_nwatch];
+        snprintf(x->name, sizeof x->name, "%s", t); x->off = strtoull(plus + 1, NULL, 0);
+        g_nwatch++;
+    }
+}
+static const char *img_base(const Image *im) { const char *b = strrchr(im->path, '/'); return b ? b + 1 : im->path; }
+int a64_watch_hit(uint64_t pc, const Image *im) {
+    if (!im) im = image_for_addr(pc);
+    if (!im) return 0;
+    for (int i = 0; i < g_nwatch; i++)
+        if (pc - im->header == g_watch[i].off && !strcmp(img_base(im), g_watch[i].name)) return 1;
+    return 0;
+}
+static void sym_addr(char *out, size_t n, uint64_t a) {
+    Image *im = image_for_addr(a);
+    if (im) snprintf(out, n, "%s+0x%llx", img_base(im), (unsigned long long)(a - im->header));
+    else snprintf(out, n, "0x%llx", (unsigned long long)a);
+}
+static pthread_mutex_t g_watch_mu = PTHREAD_MUTEX_INITIALIZER;
+void a64_watch_check(CPU *c, uint64_t pc) {
+    if (__atomic_load_n(&g_watch_left, __ATOMIC_RELAXED) <= 0 || !a64_watch_hit(pc, NULL)) return;
+    pthread_mutex_lock(&g_watch_mu);
+    if (g_watch_left > 0) {
+        g_watch_left--;
+        char where[96], lr[96]; sym_addr(where, sizeof where, pc); sym_addr(lr, sizeof lr, c->x[30]);
+        fprintf(g_wf, "a64run watch: %s thread %p lr=%s sp=%llx nzcv=%d%d%d%d\n", where, (void *)pthread_self(), lr,
+                (unsigned long long)c->sp, c->n, c->z, c->c, c->v);
+        for (int r = 0; r < 31; r++)
+            fprintf(g_wf, "  x%-2d=%016llx%s", r, (unsigned long long)c->x[r], r % 4 == 3 ? "\n" : "");
+        fprintf(g_wf, "\n  frames:");
+        uint64_t fp = c->x[29];
+        for (int k = 0; k < 16 && fp && !(fp & 7) && fp >= c->sp && fp - c->sp < (64u << 20); k++) {
+            uint64_t ret = ((uint64_t *)fp)[1], nfp = ((uint64_t *)fp)[0];
+            char b[96]; sym_addr(b, sizeof b, ret); fprintf(g_wf, " %s", b);
+            if (nfp <= fp) break;
+            fp = nfp;
+        }
+        fprintf(g_wf, "\n");
+        fflush(g_wf);
+    }
+    pthread_mutex_unlock(&g_watch_mu);
+}
+
 // Interpret from c->pc until a branch-class instruction ran or pc left the current image's text
 // (the JIT's fallback when it cannot translate a block).
 void a64_interp_block(CPU *c) {
@@ -767,6 +837,7 @@ void a64_interp_block(CPU *c) {
             if (!im) return;
             c->code_lo = im->text_lo; c->code_hi = im->text_hi;
         }
+        if (__builtin_expect(g_nwatch, 0)) a64_watch_check(c, pc);
         uint32_t in = *(uint32_t *)pc;
         c->pc = pc + 4;
         exec_insn_out(c, in, pc);
@@ -790,6 +861,7 @@ static void interp_run(CPU *c) {
         uint32_t in = *(uint32_t *)pc;
         c->pc = pc + 4;
         if (__builtin_expect(g_trace, 0)) fprintf(stderr, "%llx: %08x\n", (unsigned long long)pc, in);
+        if (__builtin_expect(g_nwatch, 0)) a64_watch_check(c, pc);
         exec_insn(c, in, pc);
     }
 }

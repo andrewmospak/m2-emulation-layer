@@ -166,6 +166,7 @@ int main(int argc, char **argv, char **envp) {
         return 2;
     }
     load_env_file();
+    a64_watch_init();
     g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 2 ? 3 : atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
     g_trace = getenv("A64RUN_TRACE") != NULL;
     const char *nj = getenv("A64RUN_NOJIT");

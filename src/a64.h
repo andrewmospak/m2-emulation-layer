@@ -230,6 +230,9 @@ int hostlib_enabled(void);
 const char *hostlib_alias(const char *name);   // a name the native library provides under another name
 extern char g_runtime_dir[1024];
 Image *image_for_addr(uint64_t a);
+extern int g_nwatch;
+void a64_watch_init(void);
+int a64_watch_hit(uint64_t pc, const Image *im);
 
 extern int g_trace, g_log_calls;
 void objc_register_image(Image *im, CPU *c);

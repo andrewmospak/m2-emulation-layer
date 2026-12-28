@@ -2353,6 +2353,7 @@ static uint8_t *translate(uint64_t pc, Image *im) {
         return NULL;
     }
     if (pc < im->text_lo || pc + 4 > im->text_hi || (pc & 3)) return NULL;
+    if (__builtin_expect(g_nwatch, 0) && a64_watch_hit(pc, im)) return NULL;   // watched: interpreted
     uint32_t ioff[BLOCK_MAX];
     uint8_t *code = g_code_ptr;
     uint64_t *slots0 = g_slot_ptr;
