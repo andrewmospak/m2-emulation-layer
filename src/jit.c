@@ -813,7 +813,7 @@ static int tr_branch(Em *e, int hf_in, uint32_t in, uint64_t pc) {
         exit_direct(e, t);
         return 1;
     }
-    if ((in >> 24) == 0x54 && !BIT(in, 4)) {                              // B.cond
+    if ((in >> 24) == 0x54) {                                           // B.cond, BC.cond (the hinted form runs the same)
         uint64_t t = pc + sext(BITS(in, 23, 5) << 2, 21);
         int cc = cond_cc(e, hf_in, in & 15);
         if (cc == CC_ALWAYS) { exit_direct(e, t); return 1; }

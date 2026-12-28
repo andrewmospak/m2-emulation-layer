@@ -311,7 +311,7 @@ static inline __attribute__((always_inline)) void exec_branch(CPU *c, uint32_t i
     uint32_t top6 = in >> 26;
     if (top6 == 0x05) { c->pc = pc + sext(BITS(in, 25, 0) << 2, 28); return; }                         // B
     if (top6 == 0x25) { c->x[30] = pc + 4; c->pc = pc + sext(BITS(in, 25, 0) << 2, 28); return; }        // BL
-    if ((in >> 24) == 0x54 && !BIT(in, 4)) {                                                             // B.cond
+    if ((in >> 24) == 0x54) {                                                                          // B.cond, BC.cond (the hinted form runs the same)
         if (cond_holds(c, in & 0xf)) c->pc = pc + sext(BITS(in, 23, 5) << 2, 21);
         return;
     }
