@@ -21,6 +21,38 @@ tool of a native x86_64 Java with the same `JAVA_VERSION` (searched in
 and `~/Library/Java/JavaVirtualMachines`). Programs started by native code
 (`NSTask`, `system`, `popen`) are not seen and still fail with "bad CPU type".
 
+java-compat profiles: a Java program that bundles native libraries only for
+arm64 (picked by `os.arch` and resource paths such as `/native/osx-arm64/...`)
+can still run on the substituted x86_64 Java when x86_64 builds of those
+libraries exist. When the swapped `bin/java` command line runs
+`-jar <dir>/<name>.jar` (given directly or from an `@argfile`; a
+`-cp <jar> <main class>` start is not matched) and a directory `<name>` exists
+in `~/.a64run/java-compat`, or, when `$A64RUN_JAVA_COMPAT_DIR` is set, in one
+of its `:`-separated directories instead, a64run inserts before `-jar` (or the
+`@argfile` holding it): `-Dos.arch=aarch64` (the program picks its arm64
+resource names), `-Djdk.internal.foreign.CABI=SYS_V` (keeps the JDK's
+foreign-function linker on the x86_64 calling convention, which it would
+otherwise also take from `os.arch`), `-Xbootclasspath/a:<profile>` (the
+profile's absolute path; resources there are found before the jar's), then each
+line of `<profile>/jvm-options` (one option per line, `#` comments). The
+profile holds the x86_64 libraries at the jar's resource paths. A profile whose
+path contains `:` is not used (it would split the boot class path). Nothing
+changes without a profile; `A64RUN_LOG=1` logs the options added. Note that
+`jdk.internal.foreign.CABI` is an internal JDK property (checked with Zulu
+27.0.1.1): a native Java that ignored it would crash on the program's first
+native call. The program also sees an arm64 `os.arch`, so it may tune itself
+(thread counts, reported platform) as on Apple Silicon.
+
+Hytale's server (`HytaleServer.jar`, started by the game for singleplayer)
+ships quiche, RocksDB and zstd for osx-arm64 only.
+`tools/build-hytale-server-libs.sh` builds x86_64 copies (quiche 0.30.1 with
+Hytale's extra FFI calls, RocksDB 11.2.4 with ZSTD/LZ4/zlib/bzip2, zstd 1.5.7;
+sources are checked against recorded commits/checksums, patches and the quiche
+`Cargo.lock` are in `tools/hytale-server-libs/`), copies the jar's x86_64 JNI
+libraries (zstd-jni, netty, jline) under their arm64 names, and installs it all
+as the profile `~/.a64run/java-compat/HytaleServer`. It needs cmake, Rust
+(cargo) and Homebrew's lz4.
+
 Debugging: `A64RUN_LOG=1` logs every call into native libraries (`A64RUN_LOG=2`
 also logs arguments and results, `A64RUN_LOG=3` also the arguments that are C
 strings), `A64RUN_LOG_OBJC=1` logs every Objective-C message the guest sends

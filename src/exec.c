@@ -6,9 +6,13 @@
 // instead: argv becomes [a64run, <target>, argv[1..]] and A64RUN_ARGV0 carries
 // the original argv[0] into the new process (main.c consumes it). An arm64
 // tool inside a JDK/JRE home is first swapped for the same tool of a native
-// x86_64 Java with the same JAVA_VERSION, if one is installed. Scripts, x86_64
-// and universal binaries with an x86_64 slice are left to the native call, as
-// is every error (ENOENT, EACCES, ...): the native call then fails the same way.
+// x86_64 Java with the same JAVA_VERSION, if one is installed; a "-jar X.jar"
+// program with a java-compat profile (a directory named X) then also gets
+// -Dos.arch=aarch64 and the profile on the boot class path, so it finds the
+// profile's x86_64 native libraries under its arm64 resource names (see
+// "java-compat profiles" below). Scripts, x86_64 and universal binaries with
+// an x86_64 slice are left to the native call, as is every error (ENOENT,
+// EACCES, ...): the native call then fails the same way.
 //
 // Limitation: only calls the guest makes through its imports are seen. Native
 // code that starts processes itself (NSTask, which uses posix_spawn inside
@@ -16,6 +20,7 @@
 #include "a64.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -180,24 +185,220 @@ static int native_jdk_tool(const char *target, char *out, size_t outlen) {
     return 1;
 }
 
-// ---------------------------------------------------------------- rewriting
-static __thread int g_force;
-typedef struct { const char *path; char *const *argv, *const *envp; char **mem[2]; char *rel; char pathbuf[PATH_MAX]; } Exec;
+// ---------------------------------------------------------------- java-compat profiles
+// A Java program started as "java [opts] -jar <dir>/<name>.jar ..." whose jar
+// bundles native libraries only for osx-arm64 (found by os.arch and resource
+// paths) can run on the native x86_64 Java with x86_64 builds of them: a
+// profile directory <name> in $A64RUN_JAVA_COMPAT_DIR (':'-separated; when set,
+// instead of ~/.a64run/java-compat) holds them at the jar's resource paths.
+// Only bin/java started with "-jar" (directly or from an @argfile) gets one;
+// "-cp <jar> <main class>" does not. The profile (made absolute) is
+// appended to the boot class path, whose resources are found before the jar's,
+// and os.arch is set to aarch64 so the program picks its arm64 resource names.
+// The JDK's own foreign-function linker would also go by that os.arch and use
+// the arm64 calling convention (a crash on the first downcall), so it is pinned
+// to the x86_64 one with jdk.internal.foreign.CABI=SYS_V.
+// <profile>/jvm-options may list more JVM options, one per line ('#' comments).
 
 static size_t vlen(char *const *v) { size_t n = 0; if (v) while (v[n]) n++; return n; }
+
+// Finding "-jar <file>" in a java command line. Scanning stops at the main class
+// (the first argument that is not an option or an option's value). @argfiles
+// are read as the launcher reads them, so "-jar" may come from one; the profile's
+// options then go in before that @argfile.
+typedef struct { int skip, want_jar, done, no_argfiles; size_t at; char jar[PATH_MAX]; } JarScan;
+
+// One token; 0 when the scan is over.
+static int jar_tok(JarScan *s, const char *a, size_t argi) {
+    static const char *const with_value[] = { "-cp", "-classpath", "--class-path", "-p", "--module-path",
+        "--upgrade-module-path", "--add-modules", "--limit-modules", "--enable-native-access",
+        "--add-reads", "--add-exports", "--add-opens", "--patch-module", "--source", "-d",
+        "--describe-module", "-addmods", "--add-enable-native-access", NULL };
+    if (s->want_jar) { if (snprintf(s->jar, sizeof s->jar, "%s", a) < (int)sizeof s->jar) s->done = 1; return 0; }
+    if (s->skip) { s->skip = 0; return 1; }
+    if (!strcmp(a, "-jar")) { s->want_jar = 1; s->at = argi; return 1; }
+    if (a[0] != '-' || !strcmp(a, "-m") || !strcmp(a, "--module") || !strncmp(a, "--module=", 9)) return 0;
+    if (!strcmp(a, "--disable-@files")) s->no_argfiles = 1;
+    for (const char *const *w = with_value; *w; w++)
+        if (!strcmp(a, *w)) { s->skip = 1; break; }
+    return 1;
+}
+
+// Feeds the tokens of an @argfile (the JDK launcher's syntax: white space
+// separates, '#' starts a comment line, '...' and "..." quote, and in quotes
+// \n \t \r \f \\ escape and a '\' at the end of a line continues it).
+// 0 when the scan is over (or the file cannot be read: no profile then).
+static int jar_argfile(JarScan *s, const char *path, size_t argi) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char *tok = malloc(PATH_MAX); size_t tl = 0, cap = PATH_MAX;
+    int c, q = 0, in = 0, go = 1;
+    if (!tok) { fclose(f); return 0; }
+    while (go && (c = getc(f)) != EOF) {
+        if (q) {
+            if (c == q) { q = 0; continue; }
+            if (c == '\\') {
+                int d = getc(f);
+                if (d == '\n' || d == '\r') {           // continuation: skip the next line's leading space
+                    if (d == '\r' && (d = getc(f)) != '\n' && d != EOF) ungetc(d, f);
+                    while ((d = getc(f)) == ' ' || d == '\t') ;
+                    if (d != EOF) ungetc(d, f);
+                    continue;
+                }
+                c = d == 'n' ? '\n' : d == 't' ? '\t' : d == 'r' ? '\r' : d == 'f' ? '\f' : d;
+                if (c == EOF) break;
+            }
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+            if (in) { tok[tl] = 0; go = jar_tok(s, tok, argi); tl = 0; in = 0; }
+            continue;
+        } else if (!in && c == '#') {
+            while ((c = getc(f)) != EOF && c != '\n') ;
+            continue;
+        } else if (c == '"' || c == '\'') { q = c; in = 1; continue; }
+        in = 1;
+        if (tl + 2 > cap) { char *nt = realloc(tok, cap * 2); if (!nt) { go = 0; s->want_jar = 0; break; } tok = nt; cap *= 2; }
+        tok[tl++] = (char)c;
+    }
+    if (go && in) { tok[tl] = 0; go = jar_tok(s, tok, argi); }
+    free(tok); fclose(f);
+    return go;
+}
+
+// Index at which to insert the profile's options and the jar's path in s->jar,
+// or 0 when the command line has no "-jar <file>" before its main class.
+static size_t java_jar_index(char *const *argv, JarScan *s) {
+    memset(s, 0, sizeof *s);
+    for (size_t i = 1; argv && argv[i] && !s->done; i++) {
+        const char *a = argv[i];
+        if (a[0] == '@' && !s->no_argfiles && !s->skip && !s->want_jar) {
+            if (a[1] == '@') { if (!jar_tok(s, a + 1, i)) break; continue; }   // "@@x" is the argument "@x"
+            if (!jar_argfile(s, a + 1, i)) break;
+            continue;
+        }
+        if (!jar_tok(s, a, i)) break;
+    }
+    return s->done ? s->at : 0;
+}
+
+static int compat_dir_in(const char *root, const char *name, char *out, size_t outlen) {
+    struct stat st;
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof p, "%s/%s", root, name) >= (int)sizeof p) return 0;
+    if (stat(p, &st) || !S_ISDIR(st.st_mode)) return 0;
+    // absolute: the child may start in another directory (a spawn chdir action)
+    char real[PATH_MAX];
+    if (!realpath(p, real) || strlen(real) >= outlen) return 0;
+    strcpy(out, real);
+    return 1;
+}
+
+// The profile directory for jar (by its file name without ".jar"), or 0. Only
+// $A64RUN_JAVA_COMPAT_DIR is searched when it is set, else ~/.a64run/java-compat.
+static int java_compat_dir(const char *jar, char *out, size_t outlen) {
+    const char *b = strrchr(jar, '/'); b = b ? b + 1 : jar;
+    size_t n = strlen(b);
+    if (n <= 4 || strcasecmp(b + n - 4, ".jar")) return 0;
+    char name[NAME_MAX + 1];
+    if (n - 4 > NAME_MAX) return 0;
+    memcpy(name, b, n - 4); name[n - 4] = 0;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    const char *cd = getenv("A64RUN_JAVA_COMPAT_DIR"), *home = getenv("HOME");
+    if (cd && *cd) {
+        char *list = strdup(cd);
+        if (!list) return 0;
+        int found = 0;
+        for (char *save = NULL, *p = strtok_r(list, ":", &save); p && !found; p = strtok_r(NULL, ":", &save))
+            found = compat_dir_in(p, name, out, outlen);
+        free(list);
+        return found;
+    }
+    if (!home) return 0;
+    char root[PATH_MAX]; snprintf(root, sizeof root, "%s/.a64run/java-compat", home);
+    return compat_dir_in(root, name, out, outlen);
+}
+
+// New argv with the profile's options inserted before "-jar" (or the @argfile
+// holding it); the strings live in *strs (one block). tool is the native Java
+// tool's path: only bin/java gets a profile. Returns NULL when there is no
+// profile (or out of memory).
+static char **java_compat_argv(const char *tool, char *const *argv, char **strs) {
+    *strs = NULL;
+    const char *tb = strrchr(tool, '/');
+    if (strcmp(tb ? tb + 1 : tool, "java")) return NULL;
+    JarScan *js = malloc(sizeof *js);
+    if (!js) return NULL;
+    size_t ji = java_jar_index(argv, js);
+    char dir[PATH_MAX];
+    int have = ji && java_compat_dir(js->jar, dir, sizeof dir);
+    if (have && strchr(dir, ':')) {                // would split the boot class path
+        if (g_log_calls) fprintf(stderr, "a64run: java-compat profile %s for %s not used: its path has a ':'\n", dir, js->jar);
+        have = 0;
+    }
+    if (!have) { free(js); return NULL; }
+    char *opts = NULL; size_t olen = 0;           // jvm-options, trimmed lines joined by NULs
+    char p[PATH_MAX + 16]; snprintf(p, sizeof p, "%s/jvm-options", dir);
+    FILE *f = fopen(p, "r");
+    size_t nopt = 0;
+    if (f) {
+        char *line = NULL; size_t cap = 0; ssize_t len;
+        while ((len = getline(&line, &cap, f)) > 0) {
+            char *a = line, *e = line + len;
+            while (*a == ' ' || *a == '\t') a++;
+            while (e > a && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+            if (e == a || *a == '#') continue;
+            char *no = realloc(opts, olen + (size_t)(e - a) + 1);
+            if (!no) break;
+            opts = no; memcpy(opts + olen, a, (size_t)(e - a)); olen += (size_t)(e - a); opts[olen++] = 0; nopt++;
+        }
+        free(line);
+        fclose(f);
+    }
+    static const char arch[] = "-Dos.arch=aarch64", cabi[] = "-Djdk.internal.foreign.CABI=SYS_V", bcp[] = "-Xbootclasspath/a:";
+    size_t dl = strlen(dir), total = sizeof arch + sizeof cabi + sizeof bcp - 1 + dl + 1 + olen;
+    char *blk = malloc(total);
+    size_t na = vlen(argv);
+    char **nv = malloc((na + nopt + 4) * sizeof *nv);
+    if (!blk || !nv) { free(blk); free(nv); free(opts); free(js); return NULL; }
+    char *w = blk, *a_arch = w; memcpy(w, arch, sizeof arch); w += sizeof arch;
+    char *a_cabi = w; memcpy(w, cabi, sizeof cabi); w += sizeof cabi;
+    char *a_bcp = w; memcpy(w, bcp, sizeof bcp - 1); w += sizeof bcp - 1; memcpy(w, dir, dl + 1); w += dl + 1;
+    if (olen) memcpy(w, opts, olen);
+    free(opts);
+    size_t k = 0;
+    for (size_t i = 0; i < ji; i++) nv[k++] = argv[i];
+    nv[k++] = a_arch; nv[k++] = a_cabi; nv[k++] = a_bcp;
+    for (size_t i = 0, off = 0; i < nopt; i++) { nv[k++] = w + off; off += strlen(w + off) + 1; }
+    for (size_t i = ji; i < na; i++) nv[k++] = argv[i];
+    nv[k] = NULL;
+    if (g_log_calls) {
+        fprintf(stderr, "a64run: java-compat profile %s for %s:", dir, js->jar);
+        for (size_t i = ji; i < ji + 3 + nopt; i++) fprintf(stderr, " %s", nv[i]);
+        fprintf(stderr, "\n");
+    }
+    free(js);
+    *strs = blk;
+    return nv;
+}
+
+// ---------------------------------------------------------------- rewriting
+static __thread int g_force;
+typedef struct { const char *path; char *const *argv, *const *envp; char **mem[2]; char *rel, *strs; char pathbuf[PATH_MAX]; } Exec;
+
 static int is_open_tool(const char *path);
 static int rewrite_open(Exec *x, char *const *argv, char *const *envp);
 
 // Decide how to start path (already resolved; NULL argv/envp allowed as in libc).
 // Returns 1 if x was rewritten (x->path/argv/envp), 0 to leave the call alone.
 static int rewrite(Exec *x, const char *path, char *const *argv, char *const *envp) {
-    x->mem[0] = x->mem[1] = NULL; x->rel = NULL;
+    x->mem[0] = x->mem[1] = NULL; x->rel = x->strs = NULL;
     if (!path) return 0;
     if (!g_force && is_open_tool(path)) return rewrite_open(x, argv, envp);
     if (!g_force && (!is_exec_file(path) || bin_kind(path) != BIN_ARM64_ONLY)) return 0;
     if (!g_force && native_jdk_tool(path, x->pathbuf, sizeof x->pathbuf)) {
         if (g_log_calls) fprintf(stderr, "a64run: exec %s -> native %s\n", path, x->pathbuf);
         x->path = x->pathbuf; x->argv = argv; x->envp = envp;
+        char **nv = java_compat_argv(x->pathbuf, argv, &x->strs);
+        if (nv) { x->mem[0] = nv; x->argv = nv; }
         return 1;
     }
     if (!g_self_exe[0]) return 0;
@@ -327,7 +528,7 @@ static int force_rewrite(Exec *x, const char *path, char *const *argv, char *con
 
 static void rewrite_free(Exec *x) {
     if (x->mem[1]) for (char **e = x->mem[1]; *e; e++) if (!strncmp(*e, "A64RUN_ARGV0=", 13)) { free(*e); break; }
-    free(x->mem[0]); free(x->mem[1]); free(x->rel);
+    free(x->mem[0]); free(x->mem[1]); free(x->rel); free(x->strs);
 }
 
 // PATH search as execvp/posix_spawnp do: the first executable regular file.
