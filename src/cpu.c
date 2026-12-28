@@ -831,6 +831,8 @@ void a64_watch_check(CPU *c, uint64_t pc) {
 // (the JIT's fallback when it cannot translate a block).
 void a64_interp_block(CPU *c) {
     for (int n = 0; n < 1024; n++) {
+        // a signal waits: deliver it between instructions (then the dispatcher goes on at its pc)
+        if (__builtin_expect(c->pend, 0) && a64_sig_deliver(c) > 0) return;
         uint64_t pc = c->pc;
         if (pc - c->code_lo >= c->code_hi - c->code_lo) {
             Image *im = image_for_code(pc);
@@ -847,6 +849,7 @@ void a64_interp_block(CPU *c) {
 
 static void interp_run(CPU *c) {
     for (;;) {
+        if (__builtin_expect(c->pend, 0)) a64_sig_deliver(c);   // a signal waits: deliver it here
         uint64_t pc = c->pc;
         if (__builtin_expect(pc - c->code_lo >= c->code_hi - c->code_lo, 0)) {
             if (pc == A64_MAGIC_RET) return;

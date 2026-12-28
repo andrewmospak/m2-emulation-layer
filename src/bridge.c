@@ -148,13 +148,31 @@ static void nest_init(void) { pthread_key_create(&nest_key, nest_free); }
 // thread) gets its CPU and guest stack on first use; they are freed when the thread exits. The key's
 // value, not the TLS block (see above), holds the CPU.
 static pthread_key_t tcpu_key; static pthread_once_t tcpu_once = PTHREAD_ONCE_INIT;
+// Set (it has no destructor) once the thread's CPU was freed as the thread exits: from then on the
+// thread may be inside free() of its other thread-local data, where neither the TLS block nor a
+// CPU may be made (see a64_thread_exiting).
+static pthread_key_t texit_key; static volatile int texit_made;
 static void tcpu_free(void *p) {
     sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old);
+    pthread_setspecific(texit_key, (void *)1);
     if (a64_tls.cpu == p) a64_tls.cpu = NULL;   // a later destructor running guest code makes a new one
     cpu_free(p);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
-static void tcpu_init(void) { pthread_key_create(&tcpu_key, tcpu_free); }
+static void tcpu_init(void) { pthread_key_create(&texit_key, NULL); texit_made = 1; pthread_key_create(&tcpu_key, tcpu_free); }
+// A signal reached a thread that is exiting and has no CPU (or TLS block) left: a guest handler
+// cannot run there (making them could re-enter the free() it interrupted), so the signal is
+// dropped, as for a thread that is gone.
+// That holds from the moment the TLS block's own destructor runs: dyld's key was made before
+// ours, so it is destroyed first, and the signal may land in its free(). A thread that still
+// holds a CPU under tcpu_key had its TLS block made first (a64_thread_cpu), so a NULL block
+// there means it is already being torn down.
+static int a64_thread_exiting(void) {
+    if (!texit_made) return 0;
+    void *v; __asm__("movq %%gs:(,%1,8), %0" : "=r"(v) : "r"(g_tlv_key));   // the TLS block, if any
+    if (!pthread_getspecific(texit_key)) return !v && pthread_getspecific(tcpu_key);
+    return !v || !a64_tls.cpu;
+}
 CPU *a64_thread_cpu(void) {
     tlv_ensure();
     CPU *c = cur_cpu;
@@ -202,6 +220,7 @@ static CPU *nest_new_locked(A64Tls *T, int depth) {
         g = nest_alloc(sizeof *g);
         if (!g) { fprintf(stderr, "a64run: out of memory for host->guest call level %d\n", depth); abort(); }
         g->tsd[0] = (uint64_t)g->tsd;
+        g->pend = T->sigp;
         t->c[depth] = g;
     }
     return g;
@@ -236,6 +255,7 @@ static inline __attribute__((always_inline)) void level_state(CPU *g, const CPU 
     g->x[30] = A64_MAGIC_RET;
 }
 // Run g from fn (its registers and stack are set up) until it returns to A64_MAGIC_RET.
+static void resume_fp(CPU *g);
 static __attribute__((noinline)) void level_run(A64Tls *T, CPU *g, uint64_t fn, int depth) {
     g->pc = fn;
     CPU *prev = T->cpu;
@@ -247,6 +267,8 @@ static __attribute__((noinline)) void level_run(A64Tls *T, CPU *g, uint64_t fn, 
     if (jr) {                  // a guest longjmp from a deeper level landed here (1), or a guest fault
         T->cpu = g; T->level = &lv; T->depth = depth + 1;   // handler redirected this level (2)
         if (jr != 2) { apply_longjmp(g, lv.lj, lv.ljval); g->pc = g->x[30]; }
+        else resume_fp(g);     // _longjmp put back the host FP control state of the _setjmp
+        if (T->sigp) g->pend = 1;   // a signal waiting for delivery (pend_flags flags every level's CPU)
     }
     cpu_run(g);
     T->level = lv.prev;
@@ -1063,7 +1085,8 @@ int bridge_fault(int sig, void *info_, void *uc_) {
         return 1;
     }
     // a guest load/store in translated code faulted: c->pc as the interpreter would have it
-    jit_fix_pc(uc, 1);
+    // (not for a SIGSEGV or SIGBUS sent with kill: sig_dispatch takes those as asynchronous)
+    if (!info_ || ((siginfo_t *)info_)->si_code != 0) jit_fix_pc(uc, 1);
     return guest_fault_handler(sig, info_, uc_);
 }
 
@@ -1534,8 +1557,8 @@ static void h_dladdr(CPU *c) {
 // old handler report the guest's own function pointer (so comparisons work), and
 // a64run's internal crash handler shows as SIG_DFL. SA_SIGINFO handlers receive
 // (sig, siginfo_t *, ucontext_t *); siginfo_t has the same layout on both
-// architectures, but the ucontext (and its mcontext) is the x86_64 one: guest
-// code that inspects or edits machine registers through it will not work.
+// architectures, and the ucontext carries an arm64 mcontext (see "Guest signal
+// handlers" below).
 static int is_own_code(uint64_t a) {
     static void *self_base;
     if (!self_base) { Dl_info di; if (dladdr((void *)bridge_init, &di)) self_base = di.dli_fbase; }
@@ -1548,35 +1571,317 @@ static uint64_t handler_to_guest(uint64_t h) {
     if (g) return g;
     return is_own_code(h) ? (uint64_t)SIG_DFL : h;
 }
-// Guest signal handlers are installed natively as sig_dispatch, which runs the guest
-// handler with the guest's own alternate signal stack (sigaltstack is emulated per
-// thread, so the host keeps its own) and an arm64 ucontext built from the guest CPU.
-// Writes the handler makes to that context are applied only for a synchronous fault of
-// a guest load or store (the faulting instruction is known exactly and has not
-// completed): runtimes such as .NET turn such a fault into an exception by pointing
-// the context at their throw helper. Execution then resumes at the new pc: the host
-// context is sent to a64_resume_level, which leaves the interrupted engine code after
-// sigreturn (so the kernel restores the signal mask and stack state). For other signals
-// the writes are not applied: the signal can arrive in the middle of an emulated
-// instruction. (Go's async preemption therefore never injects a call, which it
-// tolerates; cooperative preemption still works.)
+// ---- Guest signal handlers
+// Guest handlers are installed natively as sig_dispatch (SIGSEGV, SIGBUS and SIGTRAP stay with
+// a64run's own host handlers, which pass the guest's on). A handler gets an arm64 ucontext (its
+// mcontext is A64Mcontext, Darwin's arm64 layout) and runs as a nested call, with the guest's own
+// alternate signal stack (sigaltstack is emulated per thread; the host keeps its own).
+//
+// Synchronous faults of a guest load or store (sig_sync): the faulting instruction is known
+// exactly and has not completed. Runtimes such as .NET turn such a fault into an exception by
+// pointing the context at their throw helper. When the handler changes the context, execution
+// resumes from it: the host context is sent to a64_resume_level, which leaves the interrupted
+// engine code after sigreturn (so the kernel restores the signal mask and stack state) and
+// longjmps to the level, whose engine goes on from the CPU struct (resume_fp applies FPCR and
+// FPSR again: _longjmp restores the host FP control state of the level's _setjmp). The handler
+// runs with the guest's mask plus its sa_mask (and the signal, unless SA_NODEFER); a signal that
+// was waiting for a boundary (below) goes back to the kernel, pending, so it never runs with the
+// fault handler's registers instead of the interrupted ones, nor with a stale mask.
+//
+// Asynchronous signals (everything else: pthread_kill, kill, timers, raise, BRK): as on Darwin
+// arm64 the handler sees the exact state at an instruction boundary - every register, sp, pc (the
+// next instruction), NZCV, the V registers, FPSR/FPCR - and every change it makes to the context
+// (a new pc included) takes effect when it returns. (.NET suspends threads for its garbage
+// collector this way: the activation handler lets the collector scan and update the interrupted
+// context's registers, and may hijack lr or redirect pc.) Where the thread is decides how:
+// - In translated code exactly at an instruction boundary where NZCV is known (jit_precise):
+//   delivered at once from the host handler; a changed context is written to the CPU struct and
+//   resumed through a64_resume_level, as for faults.
+// - In a host call (the CPU's pc is not guest code: native code, a64run's emulation of a library
+//   function, the bridge around them): delivered at once, with the CPU struct as it is and pc the
+//   native function's address, which a real arm64 process would show as non-guest code too.
+//   Changes are not applied (they would be to native registers). A blocking call returns EINTR
+//   after the handler ran, as natively; handlers may siglongjmp out.
+// - Anywhere else (the interpreter or the dispatcher mid-instruction, a JIT helper, translated
+//   code between boundaries, a64run's own code): the signal waits in a one-entry per-thread slot
+//   (t_pend, a64_tls.sigp, CPU.pend), and every other asynchronous signal stays blocked until it is
+//   delivered (the host context's mask is extended on return; the original one is kept for the
+//   handler). Delivery happens at the next instruction boundary: the interpreter loops and the JIT
+//   dispatcher test CPU.pend between instructions, block entry (g_enter) and the JIT's helper calls
+//   leave translated code when it is set, and in translated code the host thread single-steps
+//   (EFLAGS.TF, step_trap) until it reaches a precise boundary or leaves the code cache for one of
+//   those (or for a host call, which delivers it as above). The handler runs with the mask a
+//   kernel would give it (the original mask, sa_mask, the signal unless SA_NODEFER); afterwards the
+//   mask it left in its context is installed (a signal deferred meanwhile takes that as its own and
+//   keeps the others blocked). At a dispatcher or interpreter boundary where NZCV may never have
+//   been stored (the JIT proved it dead there: jit_flags_dead) delivery waits a few interpreted
+//   instructions, until NZCV has been computed (at most 64: a loop that never reads its flags
+//   has no point where they are live).
+// - Every host handler that can see a guest signal (sig_dispatch, the fault handlers, trap_host)
+//   runs with all asynchronous signals blocked (its sa_mask), so none can nest between deferring
+//   a signal and returning; the guest handler gets its own mask from run_handler. Only one that
+//   cannot be blocked (a SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP sent with kill) can arrive
+//   while one waits: the waiting one then goes back to the kernel, pending.
 typedef struct {                       // Darwin _STRUCT_MCONTEXT64 (arm64)
     uint64_t far; uint32_t esr, exc;
     uint64_t x[29], fp, lr, sp, pc; uint32_t cpsr, pad;
     vreg_t v[32]; uint32_t fpsr, fpcr;
 } A64Mcontext;
-static uint64_t g_sig_guest[NSIG]; static int g_sig_flags[NSIG];
+static uint64_t g_sig_guest[NSIG]; static int g_sig_flags[NSIG]; static sigset_t g_sig_samask[NSIG];
 static __thread stack_t g_altstack = { 0, 0, SS_DISABLE };
 static __thread int g_on_altstack;
-static __attribute__((noreturn, used)) void a64_resume_level(void) {
-    _longjmp(a64_tls.level->jb, 2);
+typedef struct { int sig, flags; uint64_t gh; sigset_t omask, samask; siginfo_t info; } PendSig;
+static __thread PendSig t_pend;        // the deferred signal, while a64_tls.sigp
+static __thread int t_stepping, t_steps;
+static __thread uint32_t t_resume_fpsr;   // the guest's FPSR once a64_resume_level has resumed the level
+static sigset_t g_async_set;           // what stays blocked while a signal is deferred
+#define A64_EFL_TF 0x100ull
+static __attribute__((noreturn, used)) void a64_resume_level(void) { _longjmp(a64_tls.level->jb, 2); }
+// In level_run after that longjmp: _longjmp restored the MXCSR and x87 control word saved at the
+// level's _setjmp, so the guest's FPCR (perhaps changed since, or by the handler) is applied again,
+// and FPSR is the one the handler's context held (the host flags pending at the interruption are
+// folded into it; the restored host ones are older and dropped).
+static void resume_fp(CPU *g) { a64_fp_resume(g, t_resume_fpsr); }
+// CPU.pend of every CPU the thread has, for its levels (each tests its own; one made later takes
+// its value from T->sigp, nest_new_locked)
+static void pend_flags(A64Tls *T, uint32_t v) {
+    if (T->cpu) T->cpu->pend = v;
+    NestTab *t = T->ntab;
+    if (t) for (int k = 0; k < t->cap; k++) if (t->c[k]) t->c[k]->pend = v;
 }
+static void ctx_redirect(ucontext_t *huc) {         // resume the level from the CPU struct
+    uint64_t rsp = huc->uc_mcontext->__ss.__rsp;
+    huc->uc_mcontext->__ss.__rsp = ((rsp - 512) & ~15ull) - 8;   // below the red zone, as after a call
+    huc->uc_mcontext->__ss.__rip = (uint64_t)a64_resume_level;
+    huc->uc_mcontext->__ss.__rflags &= ~A64_EFL_TF;
+    t_stepping = 0;
+}
+// Returning to translated code with a signal still deferred: single-step to a boundary.
+static void ctx_tail(A64Tls *T, ucontext_t *huc) {
+    if (!huc || !huc->uc_mcontext) return;
+    uint64_t *fl = &huc->uc_mcontext->__ss.__rflags;
+    if (T->sigp && jit_in_cache(huc->uc_mcontext->__ss.__rip)) { *fl |= A64_EFL_TF; t_stepping = 1; t_steps = 0; }
+    else { *fl &= ~A64_EFL_TF; t_stepping = 0; }   // (a nested delivery may have ended the stepping)
+}
+static uint32_t cpu_nzcv(const CPU *c) {
+    return ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28);
+}
+enum { DL_HOST, DL_JIT, DL_ENGINE };
+static sigset_t pend_mask(A64Tls *T, sigset_t m);
+static __thread uint32_t t_fwait;
+// Runs e's guest handler for c, whose struct holds the interrupted state (exactly, for DL_JIT and
+// DL_ENGINE), with pc. huc: the host signal context (DL_HOST, DL_JIT), whose mask becomes the
+// guest's afterwards; for DL_ENGINE (an ordinary call at a boundary) the thread's mask does.
+// Returns 1 if the context changed and was written to c (DL_JIT; DL_ENGINE always writes it).
+static int run_handler(CPU *c, PendSig *e, ucontext_t *huc, int mode, uint64_t pc) {
+    A64Tls *T = &a64_tls;
+    struct { ucontext_t uc; A64Mcontext mc; } f;
+    memset(&f, 0, sizeof f);
+    if (huc) f.uc = *huc;
+    f.uc.uc_sigmask = e->omask;
+    f.uc.uc_mcsize = sizeof(A64Mcontext); f.uc.uc_mcontext = (void *)&f.mc;
+    uint64_t pc_saved = c->pc, sp_saved = c->sp;
+    for (int i = 0; i < 29; i++) f.mc.x[i] = c->x[i];
+    f.mc.fp = c->x[29]; f.mc.lr = c->x[30]; f.mc.sp = c->sp; f.mc.pc = pc;
+    f.mc.cpsr = cpu_nzcv(c);
+    for (int i = 0; i < 32; i++) f.mc.v[i] = c->vr[i];
+    uint32_t fpsr_saved = c->fpsr;   // FPSR: the collected flags plus those pending in the host FP state
+    if (huc && huc->uc_mcontext) {
+        uint16_t sw; memcpy(&sw, &huc->uc_mcontext->__fs.__fpu_fsw, sizeof sw);
+        f.mc.fpsr = a64_fpsr_at(c, huc->uc_mcontext->__fs.__fpu_mxcsr, sw);
+    } else f.mc.fpsr = a64_fpsr_get(c);
+    f.mc.fpcr = c->fpcr;
+    f.mc.far = (uint64_t)e->info.si_addr;
+    A64FpSave fps; a64_fp_save(&fps);
+    int use_alt = (e->flags & SA_ONSTACK) && !(g_altstack.ss_flags & SS_DISABLE) && !g_on_altstack;
+    if (use_alt) {
+        f.uc.uc_stack = g_altstack; f.uc.uc_onstack = 1;
+        // guest_invoke places the frame 256 bytes below c->sp
+        c->sp = ((uint64_t)g_altstack.ss_sp + g_altstack.ss_size) & ~15ull;
+        g_on_altstack = 1;
+    } else if (g_on_altstack) f.uc.uc_onstack = 1;
+    A64Mcontext given = f.mc;
+    sigset_t hm = e->omask | e->samask;
+    if (!(e->flags & SA_NODEFER)) sigaddset(&hm, e->sig);
+    pthread_sigmask(SIG_SETMASK, &hm, NULL);
+    GuestArgs a; memset(&a, 0, sizeof a);
+    a.i[0] = (uint64_t)e->sig; a.i[1] = (uint64_t)&e->info; a.i[2] = (uint64_t)&f.uc;
+    guest_invoke(c, e->gh, &a);
+    if (use_alt) g_on_altstack = 0;
+    a64_fp_restore(&fps);            // drops the FP flags the handler raised (sigreturn restores FPSR)
+    // The mask the handler left in its context. A signal deferred during the handler (it found
+    // every other one blocked) keeps them blocked and takes this mask as its own; if the mask now
+    // blocks it, it goes back to the kernel, pending.
+    pthread_sigmask(SIG_BLOCK, &g_async_set, NULL);
+    sigset_t m = pend_mask(T, f.uc.uc_sigmask);
+    if (huc) huc->uc_sigmask = m; else pthread_sigmask(SIG_SETMASK, &m, NULL);
+    int changed = memcmp(given.x, f.mc.x, sizeof given.x) || given.fp != f.mc.fp || given.lr != f.mc.lr ||
+                  given.sp != f.mc.sp || given.pc != f.mc.pc || ((given.cpsr ^ f.mc.cpsr) & 0xf0000000u) ||
+                  memcmp(given.v, f.mc.v, sizeof given.v) || given.fpsr != f.mc.fpsr || given.fpcr != f.mc.fpcr;
+    if (mode == DL_JIT && changed && !(T->level && T->level->c == c && T->cpu == c)) {
+        if (g_log_calls) fprintf(stderr, "a64run: signal %d: the handler's changes to the context cannot be applied here\n", e->sig);
+        changed = 0;
+    }
+    if (mode == DL_ENGINE || (mode == DL_JIT && changed)) {
+        for (int i = 0; i < 29; i++) c->x[i] = f.mc.x[i];
+        c->x[29] = f.mc.fp; c->x[30] = f.mc.lr; c->sp = f.mc.sp; c->pc = f.mc.pc;
+        c->n = f.mc.cpsr >> 31 & 1; c->z = f.mc.cpsr >> 30 & 1; c->c = f.mc.cpsr >> 29 & 1; c->v = f.mc.cpsr >> 28 & 1;
+        for (int i = 0; i < 32; i++) c->vr[i] = f.mc.v[i];
+        c->excl_addr = 0; c->excl_size = 0;    // exception return clears the exclusive monitor
+        uint32_t fpcr0 = c->fpcr;
+        c->fpcr = f.mc.fpcr;
+        if (mode == DL_ENGINE) {
+            c->fpsr = f.mc.fpsr;               // the host flags were folded in (a64_fpsr_get) and dropped
+            if (c->fpcr != fpcr0) a64_fp_sync(c);
+        } else {
+            c->fpsr = fpsr_saved;
+            t_resume_fpsr = f.mc.fpsr;         // applied by resume_fp, with FPCR
+        }
+        if (g_log_calls > 1 && given.pc != f.mc.pc) fprintf(stderr, "a64run: signal %d handler redirected the guest to pc=0x%llx\n", e->sig, (unsigned long long)c->pc);
+        return mode == DL_JIT;
+    }
+    c->sp = sp_saved;
+    c->pc = pc_saved;
+    c->fpsr = fpsr_saved;            // sigreturn restores FPSR (the host restores its MXCSR itself)
+    if (mode == DL_JIT) c->excl_addr = 0;
+    return 0;
+}
+// Translated code at a precise boundary (jit_precise): run the handler from the host handler.
+static void deliver_jit(CPU *c, PendSig *e, ucontext_t *huc, uint64_t pc) {
+    A64Tls *T = &a64_tls;
+    if (run_handler(c, e, huc, DL_JIT, pc)) ctx_redirect(huc);
+    else ctx_tail(T, huc);
+}
+// Delivery at an engine boundary where NZCV is dead (the JIT may never have stored it): the
+// instructions interpreted since, and bit 31 once one of them set NZCV (the struct is exact again).
+// (t_fwait, declared above)
+static void pend_take(A64Tls *T, PendSig *e) {
+    t_fwait = 0;
+    *e = t_pend;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    T->sigp = 0;
+    pend_flags(T, 0);
+}
+// The guest's mask m becomes the thread's (a handler returned with it in its context). A signal
+// deferred meanwhile takes m as its own mask and keeps the others blocked until it is delivered;
+// if m blocks it, it goes back to the kernel, pending. Returns the mask to install.
+static sigset_t pend_mask(A64Tls *T, sigset_t m) {
+    if (T->sigp) {
+        if (sigismember(&m, t_pend.sig)) { int s = t_pend.sig; T->sigp = 0; pend_flags(T, 0); t_fwait = 0; pthread_kill(pthread_self(), s); }
+        else { t_pend.omask = m; m |= g_async_set; }
+    }
+    return m;
+}
+int a64_sig_deliver(CPU *c) {
+    A64Tls *T = &a64_tls;
+    if (!T->sigp) {
+        c->pend = 0;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (T->sigp) c->pend = 1;
+        return 0;
+    }
+    // NZCV may be stale here: interpret on until an instruction has set it, or for at most 64
+    // instructions (a loop that never reads its flags may never stop at a point where they are
+    // live; there the handler sees the last stored NZCV, which the code ahead overwrites anyway).
+    if (!(t_fwait >> 31) && (t_fwait & 0xff) < 64 && jit_flags_dead(c->pc)) {
+        t_fwait = (t_fwait + 1) | (jit_sets_flags(c->pc) ? 1u << 31 : 0);
+        return -1;
+    }
+    int saved_errno = errno;
+    PendSig e; pend_take(T, &e);
+    run_handler(c, &e, NULL, DL_ENGINE, c->pc);
+    errno = saved_errno;
+    return 1;
+}
+// A single-step trap (see the comment above): deliver at a precise boundary, or stop stepping
+// where translated code is left.
+static void step_trap(ucontext_t *huc) {
+    int saved_errno = errno;
+    A64Tls *T = &a64_tls;
+    CPU *c = T->cpu;
+    if (!T->sigp || !c) { huc->uc_mcontext->__ss.__rflags &= ~A64_EFL_TF; t_stepping = 0; errno = saved_errno; return; }
+    CPU *jc = NULL; uint64_t jpc = 0;
+    int w = jit_precise(huc, &jc, &jpc);
+    PendSig e;
+    if (w == 1 && jc == c) { pend_take(T, &e); deliver_jit(c, &e, huc, jpc); errno = saved_errno; return; }
+    if (w == 0 && ++t_steps < 200000) { errno = saved_errno; return; }   // inside translated code: step on
+    huc->uc_mcontext->__ss.__rflags &= ~A64_EFL_TF; t_stepping = 0;
+    if (w == 0) {                    // no boundary found (should not happen): deliver as before
+        if (g_log_calls) fprintf(stderr, "a64run: signal %d: no instruction boundary reached\n", t_pend.sig);
+        pend_take(T, &e); run_handler(c, &e, huc, DL_HOST, c->pc); ctx_tail(T, huc);
+    } else if (!image_for_code(c->pc)) {   // into a host call
+        pend_take(T, &e); run_handler(c, &e, huc, DL_HOST, c->pc); ctx_tail(T, huc);
+    }                                // else into a helper or the dispatcher: they test CPU.pend
+    errno = saved_errno;
+}
+static void sig_sync(int sig, siginfo_t *info, void *uc_);
 static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
+    int saved_errno = errno;
+    uint64_t gh = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
+    if (!gh || a64_thread_exiting()) { errno = saved_errno; return; }
+    CPU *c = a64_thread_cpu();
+    // A fault (kill and pthread_kill give si_code 0). (The kernel fills in si_code from the
+    // thread's last exception even for a sent signal: after a64run's single steps a sent SIGILL
+    // or SIGFPE reads as ILL_ILLOPC or FPE_FLTINV. Guest code never raises those two - the engines
+    // do not fault that way - so a real one comes from native code, in a host call.)
+    if (info && info->si_code != 0 &&
+        (sig == SIGSEGV || sig == SIGBUS || ((sig == SIGILL || sig == SIGFPE) && !image_for_code(c->pc)))) {
+        errno = saved_errno;
+        sig_sync(sig, info, uc_);
+        return;
+    }
+    A64Tls *T = &a64_tls;
+    ucontext_t *huc = (ucontext_t *)uc_;
+    if (!huc || !huc->uc_mcontext) huc = NULL;
+    PendSig e;
+    memset(&e, 0, sizeof e);
+    e.sig = sig; e.flags = g_sig_flags[sig]; e.gh = gh; e.samask = g_sig_samask[sig];
+    if (huc) e.omask = huc->uc_sigmask; else pthread_sigmask(SIG_BLOCK, NULL, &e.omask);
+    if (info) e.info = *info;
+    if ((sig == SIGILL || sig == SIGFPE) && e.info.si_code) e.info.si_code = 0;   // sent: the code was stale (above)
+    // (Every asynchronous signal is blocked here: the host handlers have them all in sa_mask.)
+    // Another signal waits already: only one that cannot be blocked gets here then (a SIGSEGV,
+    // SIGBUS, SIGILL, SIGFPE or SIGTRAP sent with kill). The waiting one goes back to the kernel,
+    // pending (the mask still blocks it), and this one takes its place.
+    if (T->sigp) {
+        PendSig o; pend_take(T, &o);
+        pthread_kill(pthread_self(), o.sig);
+        e.omask = o.omask;           // the guest's mask (the thread's has every async signal blocked)
+    }
+    CPU *jc = NULL; uint64_t jpc = 0;
+    int w = huc ? jit_precise(huc, &jc, &jpc) : -1;
+    if (w == 1 && jc == c) deliver_jit(c, &e, huc, jpc);
+    else if ((w < 0 && !image_for_code(c->pc)) || !huc) {
+        // in a host call
+        run_handler(c, &e, huc, DL_HOST, c->pc);
+        ctx_tail(T, huc);
+    } else {                         // wait for the next instruction boundary
+        t_pend = e;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        T->sigp = 1;
+        pend_flags(T, 1);
+        huc->uc_sigmask |= g_async_set;
+        if (w >= 0) { huc->uc_mcontext->__ss.__rflags |= A64_EFL_TF; t_stepping = 1; t_steps = 0; }
+    }
+    errno = saved_errno;
+}
+// A synchronous fault: the guest load or store is redirected when the handler changes the context.
+static void sig_sync(int sig, siginfo_t *info, void *uc_) {
     int saved_errno = errno;
     uint64_t gh = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
     CPU *c = a64_thread_cpu();
     if (!gh) { errno = saved_errno; return; }
     ucontext_t *huc = (ucontext_t *)uc_;
+    if (huc && !huc->uc_mcontext) huc = NULL;
+    A64Tls *T = &a64_tls;
+    // The guest's signal mask: an asynchronous signal waiting for an instruction boundary (it may
+    // wait on through a fault, while single-stepping) has every other one blocked. It goes back to
+    // the kernel, pending: it runs when the guest's mask allows (in or after this handler, or once
+    // a handler that jumps out restored its mask), and never with the fault handler's registers
+    // in the place of the interrupted ones.
+    sigset_t gmask;
+    if (huc) gmask = huc->uc_sigmask; else pthread_sigmask(SIG_BLOCK, NULL, &gmask);
+    if (T->sigp) { PendSig o; pend_take(T, &o); pthread_kill(pthread_self(), o.sig); gmask = o.omask; }
     // Interrupted translated code: c->pc becomes the guest pc of that instruction, for the context
     // the handler sees. It is put back afterwards: the translated code may already have stored the
     // next pc (a block exit on its way to the dispatcher), and that must not be lost.
@@ -1588,6 +1893,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     int sync_fault = 0;
     memset(&f, 0, sizeof f);
     if (huc) f.uc = *huc;
+    f.uc.uc_sigmask = gmask;
     f.uc.uc_mcsize = sizeof(A64Mcontext); f.uc.uc_mcontext = (void *)&f.mc;
     for (int i = 0; i < 29; i++) f.mc.x[i] = c->x[i];
     f.mc.fp = c->x[29]; f.mc.lr = c->x[30]; f.mc.sp = c->sp; f.mc.pc = c->pc;
@@ -1602,7 +1908,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     f.mc.cpsr = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28);
     for (int i = 0; i < 32; i++) f.mc.v[i] = c->vr[i];
     uint32_t fpsr_saved = c->fpsr;   // FPSR: the collected flags plus those pending in the host FP state
-    if (huc && huc->uc_mcontext) {
+    if (huc) {
         uint16_t sw; memcpy(&sw, &huc->uc_mcontext->__fs.__fpu_fsw, sizeof sw);
         f.mc.fpsr = a64_fpsr_at(c, huc->uc_mcontext->__fs.__fpu_mxcsr, sw);
     } else f.mc.fpsr = a64_fpsr_get(c);
@@ -1617,12 +1923,20 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
         g_on_altstack = 1;
     } else if (g_on_altstack) f.uc.uc_onstack = 1;
     A64Mcontext given = f.mc;
+    // the handler's mask: the guest's, its sa_mask, and the signal itself unless SA_NODEFER
+    sigset_t hm = gmask | g_sig_samask[sig];
+    if (!(g_sig_flags[sig] & SA_NODEFER)) sigaddset(&hm, sig);
+    pthread_sigmask(SIG_SETMASK, &hm, NULL);
     GuestArgs a; memset(&a, 0, sizeof a);
     a.i[0] = (uint64_t)sig; a.i[1] = (uint64_t)info; a.i[2] = (uint64_t)&f.uc;
     guest_invoke(c, gh, &a);
     if (use_alt) g_on_altstack = 0;
-    A64Tls *T = &a64_tls;
-    if (sync_fault && huc && huc->uc_mcontext && T->level && T->level->c == c && T->cpu == c &&
+    // On return, the mask the handler left in its context (a signal deferred during the handler
+    // takes it as its own, pend_mask).
+    pthread_sigmask(SIG_BLOCK, &g_async_set, NULL);
+    sigset_t m = pend_mask(T, f.uc.uc_sigmask);
+    if (huc) huc->uc_sigmask = m; else pthread_sigmask(SIG_SETMASK, &m, NULL);
+    if (sync_fault && huc && T->level && T->level->c == c && T->cpu == c &&
         (memcmp(given.x, f.mc.x, sizeof given.x) || given.fp != f.mc.fp || given.lr != f.mc.lr ||
          given.sp != f.mc.sp || given.pc != f.mc.pc || given.cpsr != f.mc.cpsr ||
          memcmp(given.v, f.mc.v, sizeof given.v) || given.fpcr != f.mc.fpcr)) {
@@ -1631,16 +1945,16 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
         c->n = f.mc.cpsr >> 31 & 1; c->z = f.mc.cpsr >> 30 & 1; c->c = f.mc.cpsr >> 29 & 1; c->v = f.mc.cpsr >> 28 & 1;
         for (int i = 0; i < 32; i++) c->vr[i] = f.mc.v[i];
         c->fpcr = f.mc.fpcr; c->fpsr = fpsr_saved; c->excl_addr = 0; c->excl_size = 0;
+        t_resume_fpsr = f.mc.fpsr;           // applied by resume_fp, with FPCR
         if (g_log_calls) fprintf(stderr, "a64run: signal %d handler redirected the guest to pc=0x%llx\n", sig, (unsigned long long)c->pc);
-        uint64_t rsp = huc->uc_mcontext->__ss.__rsp;
-        huc->uc_mcontext->__ss.__rsp = ((rsp - 512) & ~15ull) - 8;   // below the red zone, as after a call
-        huc->uc_mcontext->__ss.__rip = (uint64_t)a64_resume_level;
+        ctx_redirect(huc);
         errno = saved_errno;
         return;
     }
     c->sp = sp_saved;
     c->pc = pc_saved;
     c->fpsr = fpsr_saved;            // sigreturn restores FPSR (the host restores its MXCSR itself)
+    ctx_tail(T, huc);                // a signal deferred during the handler waits on (single-steps)
     errno = saved_errno;
 }
 static void h_sigaltstack(CPU *c) {
@@ -1657,10 +1971,11 @@ static void h_sigaltstack(CPU *c) {
 }
 // SIGSEGV and SIGBUS stay with a64run's own handler (it catches native calls into
 // guest code); the guest's handlers for them are kept here and run from there.
-static struct sigaction g_fault_act[2];   // SIGSEGV, SIGBUS as the guest set them
-static int fault_idx(int sig) { return sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : -1; }
+// SIGTRAP too: a64run single-steps with it (step_trap).
+static struct sigaction g_fault_act[3];   // SIGSEGV, SIGBUS, SIGTRAP as the guest set them
+static int fault_idx(int sig) { return sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : sig == SIGTRAP ? 2 : -1; }
 static int guest_fault_handler(int sig, void *info, void *uc) {
-    if (fault_idx(sig) < 0 || !g_sig_guest[sig]) return 0;
+    if (fault_idx(sig) < 0 || sig == SIGTRAP || !g_sig_guest[sig]) return 0;
     if (g_log_calls) {   // the guest's handler takes the fault over (and may end the process its own way)
         const siginfo_t *si = info; const ucontext_t *u = uc; CPU *c = cur_cpu;
         Dl_info hd; uint64_t rip = u && u->uc_mcontext ? u->uc_mcontext->__ss.__rip : 0;
@@ -1681,6 +1996,38 @@ static int guest_fault_handler(int sig, void *info, void *uc) {
     sig_dispatch(sig, info, uc);
     return 1;
 }
+// The host SIGTRAP handler: a64run's single steps (step_trap), else the guest's disposition.
+static void trap_host(int sig, siginfo_t *info, void *uc) {
+    ucontext_t *huc = uc;
+    // (TF is only ever set by a64run: a trap with it set is a step, even after the stepping ended)
+    if (huc && huc->uc_mcontext && (huc->uc_mcontext->__ss.__rflags & A64_EFL_TF)) { step_trap(huc); return; }
+    if (g_sig_guest[SIGTRAP]) { sig_dispatch(sig, info, uc); return; }
+    struct sigaction *ga = &g_fault_act[2];
+    if (ga->sa_handler == SIG_IGN) return;
+    if (ga->sa_handler != SIG_DFL) {           // a native handler
+        if (ga->sa_flags & SA_SIGINFO) ga->sa_sigaction(sig, info, uc); else ga->sa_handler(sig);
+        return;
+    }
+    signal(SIGTRAP, SIG_DFL);                  // the default action: the process ends
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGTRAP); pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    raise(SIGTRAP);
+}
+static void signals_init(void) {
+    sigfillset(&g_async_set);
+    sigdelset(&g_async_set, SIGSEGV); sigdelset(&g_async_set, SIGBUS); sigdelset(&g_async_set, SIGILL);
+    sigdelset(&g_async_set, SIGFPE); sigdelset(&g_async_set, SIGTRAP);
+    sigdelset(&g_async_set, SIGKILL); sigdelset(&g_async_set, SIGSTOP);
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = trap_host; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sa.sa_mask = g_async_set;
+    sigaction(SIGTRAP, &sa, NULL);
+    // The fault handlers (main.c) pass faults and kill-sent SIGSEGV/SIGBUS to sig_dispatch and
+    // sig_sync: they too run with every asynchronous signal blocked.
+    int fs[] = { SIGSEGV, SIGBUS, SIGILL };
+    for (int i = 0; i < 3; i++) {
+        struct sigaction o;
+        if (sigaction(fs[i], NULL, &o) == 0 && (o.sa_flags & SA_SIGINFO)) { o.sa_mask |= g_async_set; sigaction(fs[i], &o, NULL); }
+    }
+}
 static void h_sigaction(CPU *c) {
     int sig = (int)c->x[0];
     struct sigaction *in = (struct sigaction *)c->x[1], copy, old;
@@ -1692,7 +2039,7 @@ static void h_sigaction(CPU *c) {
             g_fault_act[fi] = *in;
             uint64_t h = (uint64_t)in->sa_handler;
             g_sig_guest[sig] = is_guest_text(h) ? h : 0;
-            g_sig_flags[sig] = in->sa_flags;
+            g_sig_flags[sig] = in->sa_flags; g_sig_samask[sig] = in->sa_mask;
         }
         if (outp) *outp = prev;
         c->x[0] = 0;
@@ -1700,22 +2047,26 @@ static void h_sigaction(CPU *c) {
     }
     uint64_t prev_guest = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
     int prev_flags = (sig > 0 && sig < NSIG) ? g_sig_flags[sig] : 0;
+    sigset_t prev_samask = (sig > 0 && sig < NSIG) ? g_sig_samask[sig] : 0;
     if (in) {
         copy = *in;
         uint64_t h = (uint64_t)copy.sa_handler;
         if (sig > 0 && sig < NSIG && is_guest_text(h)) {
-            g_sig_guest[sig] = h; g_sig_flags[sig] = copy.sa_flags;
+            g_sig_guest[sig] = h; g_sig_flags[sig] = copy.sa_flags; g_sig_samask[sig] = copy.sa_mask;
             copy.sa_sigaction = sig_dispatch; copy.sa_flags |= SA_SIGINFO;
+            // sig_dispatch runs with every asynchronous signal blocked (it may defer this one, and
+            // nothing may nest before it returns); the guest's handler gets its own sa_mask.
+            copy.sa_mask |= g_async_set;
         } else {
             if (sig > 0 && sig < NSIG) g_sig_guest[sig] = 0;
             copy.sa_handler = (void (*)(int))handler_to_host(h);
         }
     }
     int r = sigaction(sig, in ? &copy : NULL, outp ? &old : NULL);
-    if (r != 0 && in && sig > 0 && sig < NSIG) { g_sig_guest[sig] = prev_guest; g_sig_flags[sig] = prev_flags; }
+    if (r != 0 && in && sig > 0 && sig < NSIG) { g_sig_guest[sig] = prev_guest; g_sig_flags[sig] = prev_flags; g_sig_samask[sig] = prev_samask; }
     if (r == 0 && outp) {
         uint64_t h = (uint64_t)old.sa_handler, g;
-        if (h == (uint64_t)sig_dispatch && prev_guest) { g = prev_guest; old.sa_flags = prev_flags; }
+        if (h == (uint64_t)sig_dispatch && prev_guest) { g = prev_guest; old.sa_flags = prev_flags; old.sa_mask = prev_samask; }
         else {
             g = handler_to_guest(h);
             if (g == (uint64_t)SIG_DFL && h != g) { memset(&old, 0, sizeof old); }
@@ -2707,5 +3058,6 @@ void bridge_init(void) {
     reg_special("$ss15__VaListBuilderC14deallocStorage9wordCount7storageySi_SpySiGtF", h_vab_dealloc_storage);
     objc_bridge_register(reg_special);
     exec_register(reg_special);
+    signals_init();
     if (g_log_calls) atexit(report_faults);
 }

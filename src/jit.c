@@ -56,6 +56,14 @@
 //   for a fault, as the interpreter has already advanced c->pc when an access faults; the guest's
 //   signal context then reports the faulting load/store itself). A signal that arrives in an exit
 //   stub, after the stub stored the next pc, leaves that pc alone. Helpers set c->pc themselves.
+// - Asynchronous signals (bridge.c, "Guest signal handlers") need the exact state at an instruction
+//   boundary: jit_precise accepts a host rip only at the start of an instruction's code, outside
+//   windows and slow paths, where the block's NZCV table (FL_*, made in pass 2) says where NZCV is
+//   (the CPU struct, or the host flags of an unstored result a following consumer uses). Elsewhere
+//   the signal waits (CPU.pend) and the thread single-steps to such a boundary; block entry
+//   (g_enter) and every helper call test CPU.pend and leave for the dispatcher, which delivers it,
+//   as the interpreter does between instructions. A handler's changes resume from the CPU struct
+//   (a64_resume_level), so no host register or flag is ever edited.
 // - A64RUN_NOJIT=1 (g_nojit) and A64RUN_TRACE select the plain interpreter.
 #include "a64.h"
 #include <stdlib.h>
@@ -89,7 +97,9 @@ typedef struct JBlock {
     int8_t rmap[32];              // guest register (31: SP) -> host register while in the block, -1
     int8_t vmap[32];              // guest V register -> xmm register, -1
     uint32_t ioff[];              // host offset of each instruction's code (ninsn entries), then
-                                  // nwin [start, end) ranges where the CPU struct holds the registers
+                                  // nwin [start, end) ranges where the CPU struct holds the registers,
+                                  // ncold (offset, instruction) pairs of the slow paths, then (as
+                                  // bytes, see FL_*) where NZCV is at the start of each instruction
 
 } JBlock;
 
@@ -134,6 +144,7 @@ static inline Mem MBI(int b, int i, int s, int32_t d) { Mem m = { b, i, s, d }; 
 #define OFF_V     ((int32_t)offsetof(CPU, v))
 #define OFF_VR(r) ((int32_t)(offsetof(CPU, vr) + 16 * (r)))
 #define OFF_FPCR  ((int32_t)offsetof(CPU, fpcr))
+#define OFF_PEND  ((int32_t)offsetof(CPU, pend))
 #define MC(off) MB(RBX, (off))
 #define MX(r) MC(OFF_X(r))
 
@@ -528,6 +539,12 @@ static void vload_cached(Em *e) {
 // ================================================================ flags and conditions
 enum { HF_NONE, HF_SUB, HF_ADD, HF_FCMP };   // host flags valid after a sub/cmp (C = !CF), an add/logic op (C = CF), ucomis
 static uint8_t g_fw[BLOCK_MAX + 1], g_fst[BLOCK_MAX + 1], g_fr[BLOCK_MAX + 1];   // see flags_plan
+// Where NZCV is at the start of each instruction (JBlock, for jit_precise): in the CPU struct, in
+// the host flags only (HF_SUB/HF_ADD/HF_FCMP: an unstored result an immediately following consumer
+// uses), or nowhere (dead: overwritten before any read, so the translator never stored it).
+#define FL_STRUCT 0
+#define FL_LOST   0xff
+static uint8_t g_flst[BLOCK_MAX];
 static int g_cur_i;                                   // index of the instruction being translated
 static int g_keep;   // the instruction's code leaves the host flags alone (a following consumer may use them)
 static inline void flags_read(void) { g_fr[g_cur_i] = 1; }
@@ -638,7 +655,9 @@ static void count_site(Em *e, uint32_t in, uint64_t pc, int kind) {
 // Calls fn(cpu, in, pc), the interpreter on one instruction: the cached registers are stored
 // before and loaded again after (the helper may read or write any of them, and NZCV). From the
 // argument setup to the end of the reload the CPU struct holds the registers (a window).
+static int g_hlp;   // the instruction being translated became a helper call
 static void emit_helper(Em *e, void *fn, uint32_t in, uint64_t pc) {
+    g_hlp = 1;
     flags_read();
     count_site(e, in, pc, fn == (void *)a64_exec_fp ? 1 : 0);
     flush_regs(e);
@@ -646,6 +665,11 @@ static void emit_helper(Em *e, void *fn, uint32_t in, uint64_t pc) {
     mov_rr(e, 1, RDI, RBX); mov_ri(e, RSI, in); mov_ri(e, RDX, pc);
     lea(e, 1, RAX, MB(RDX, 4)); mov_mr(e, 1, MC(OFF_PC), RAX);   // c->pc = pc + 4 before the call, as the
     call_abs(e, fn);                                             // helper sets it (a signal in its prologue)
+    // An asynchronous signal arrived during the helper (and waits for an instruction boundary): the
+    // CPU struct holds the complete state after this instruction, c->pc included, so leave the
+    // block for the dispatcher, which delivers it. (Translated code never checks otherwise.)
+    alu_m8i(e, A_CMP, MC(OFF_PEND), 0);
+    jcc_to(e, CC_NE, g_exit_nolink);
     load_cached(e); vload_cached(e);
     win_add(a, e->p);
     if (g_pass == 2) g_nhelper++;
@@ -2385,11 +2409,20 @@ static uint8_t *translate(uint64_t pc, Image *im) {
         }
         int hf = HF_NONE, ended = 0;
         uint64_t p = pc;
+        // fs: the CPU struct's NZCV is current (for g_flst, pass 2). At the block start it is unless
+        // NZCV is dead there (a predecessor may then have left it unstored, see exit_direct).
+        int fs = !flags_dead_at(pc);
         n = 0;
         while (n < BLOCK_MAX && p >= im->text_lo && p + 4 <= im->text_hi) {
             g_cur_i = n;
+            g_flst[n] = fs ? FL_STRUCT : hf != HF_NONE ? (uint8_t)hf : FL_LOST;
             ioff[n++] = (uint32_t)(e.p - code);
-            if (tr_insn(&e, &hf, *(const uint32_t *)p, p)) { ended = 1; break; }
+            uint32_t in = *(const uint32_t *)p;
+            g_hlp = 0;
+            int r = tr_insn(&e, &hf, in, p);
+            if (g_hlp) { if (flag_use(in) == 1) fs = 1; }          // the interpreter wrote NZCV to the struct
+            else if (g_fw[n - 1]) fs = g_pass == 2 && g_fst[n - 1]; // a producer: stored only if read later
+            if (r) { ended = 1; break; }
             p += 4;
         }
         g_cur_i = n;
@@ -2407,7 +2440,8 @@ static uint8_t *translate(uint64_t pc, Image *im) {
     memcpy(b->ioff + n, g_win, g_nwin * sizeof g_win[0]);
     b->ncold = (uint32_t)g_ncoldtab / 2;
     memcpy(b->ioff + n + 2 * g_nwin, g_coldtab, g_ncoldtab * sizeof g_coldtab[0]);
-    g_meta_ptr += (sizeof *b + (n + 2 * g_nwin + g_ncoldtab) * sizeof ioff[0] + 15) & ~(size_t)15;
+    memcpy(b->ioff + n + 2 * g_nwin + g_ncoldtab, g_flst, (size_t)n);
+    g_meta_ptr += (sizeof *b + (n + 2 * g_nwin + g_ncoldtab) * sizeof ioff[0] + n + 15) & ~(size_t)15;
     g_code_ptr = (uint8_t *)(((uintptr_t)e.p + 15) & ~(uintptr_t)15);
     g_blist[g_nblocks] = b;
     __atomic_store_n(&g_nblocks, g_nblocks + 1, __ATOMIC_RELEASE);
@@ -2479,9 +2513,11 @@ static uint8_t *host_thunk_locked(uint64_t fn) {
 
 // fork() while another thread translates would leave g_lock locked in the child.
 static int g_fork_locked;
-static void jit_fork_prepare(void) { g_fork_locked = !t_translating; if (g_fork_locked) pthread_mutex_lock(&g_lock); }
-static void jit_fork_parent(void) { if (g_fork_locked) pthread_mutex_unlock(&g_lock); }
-static void jit_fork_child(void) { if (g_fork_locked) pthread_mutex_init(&g_lock, NULL); }
+// While fork holds g_lock, a signal handler on the forking thread must not translate (it would
+// wait for g_lock, held by its own thread): t_translating makes it interpret, as during a translation.
+static void jit_fork_prepare(void) { g_fork_locked = !t_translating; if (g_fork_locked) { pthread_mutex_lock(&g_lock); t_translating = 1; } }
+static void jit_fork_parent(void) { if (g_fork_locked) { t_translating = 0; pthread_mutex_unlock(&g_lock); } }
+static void jit_fork_child(void) { if (g_fork_locked) { t_translating = 0; pthread_mutex_init(&g_lock, NULL); } }
 
 // Helper calls grouped by encoding with the register fields masked off (an "opcode class")
 static int hs_cmp(const void *a, const void *b) {
@@ -2560,8 +2596,13 @@ static void jit_init(void) {
     alu_ri(&e, 1, A_SUB, RSP, 8);                                 // rsp is 16-byte aligned in blocks
     mov_rr(&e, 1, RBX, RDI);
     mov_ri(&e, R12, (uint64_t)g_htab);
+    // A signal waits (it arrived in the dispatcher after its check): back to the dispatcher.
+    // Past this check a signal in translated code is single-stepped to a boundary (bridge.c).
+    alu_m8i(&e, A_CMP, MC(OFF_PEND), 0);
+    uint8_t *jpend = jcc32(&e, CC_NE);
     op_r(&e, 0, 0, 0xFF, 4, RSI, 0);                              // jmp rsi
     g_exit_nolink = e.p;
+    patch(jpend, e.p);
     alu_rr(&e, 0, A_XOR, RAX, RAX);
     g_exit_link = e.p;                                            // rax = slot to link (or 0)
     alu_ri(&e, 1, A_ADD, RSP, 8);
@@ -2610,6 +2651,12 @@ int jit_run(CPU *c) {
     }
     uint64_t *link = NULL;
     for (;;) {
+        if (__builtin_expect(c->pend, 0)) {           // an asynchronous signal waits: deliver it here
+            link = NULL;
+            // not yet (NZCV may be stale at this pc): interpret, which delivers it as soon as it can
+            if (a64_sig_deliver(c) < 0) a64_interp_block(c);
+            continue;
+        }
         uint64_t pc = c->pc;
         if (pc == A64_MAGIC_RET) return 1;
         // A block start that was not interpreted g_jit_hot times yet has no translation (its counter
@@ -2710,4 +2757,50 @@ CPU *jit_fix_pc(void *uc_, int fault) {
     uint64_t ipc = b->pc + 4ull * i;
     c->pc = (fault || off > b->ioff[i]) ? ipc + 4 : ipc;
     return c;
+}
+
+int jit_in_cache(uint64_t rip) { return g_ok && rip >= (uint64_t)g_code && rip < (uint64_t)g_code_end; }
+// (Without the JIT the CPU struct's NZCV is always exact: only translated code leaves it stale.)
+int jit_flags_dead(uint64_t pc) { return g_ok && flags_dead_at(pc); }
+int jit_sets_flags(uint64_t pc) {
+    Image *im = image_for_code(pc);
+    return im && pc >= im->text_lo && pc + 4 <= im->text_hi && flag_use(*(const uint32_t *)pc) == 1;
+}
+
+int jit_precise(void *uc_, CPU **cp, uint64_t *pcp) {
+    ucontext_t *uc = uc_;
+    if (!g_ok || !uc || !uc->uc_mcontext) return -1;
+    _STRUCT_X86_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+    uint64_t rip = ss->__rip;
+    if (rip < (uint64_t)g_code || rip >= (uint64_t)g_code_end) return -1;
+    uint32_t n = __atomic_load_n(&g_nblocks, __ATOMIC_ACQUIRE);
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) { uint32_t mid = (lo + hi) / 2; if ((uint64_t)g_blist[mid]->code <= rip) lo = mid + 1; else hi = mid; }
+    if (!lo) return 0;
+    JBlock *b = g_blist[lo - 1];
+    if (rip >= (uint64_t)b->code + b->len) return 0;        // a stub, a thunk, the entry/exit code
+    uint32_t off = (uint32_t)(rip - (uint64_t)b->code);
+    const uint32_t *win = b->ioff + b->ninsn, *cold = win + 2 * b->nwin;
+    for (uint32_t k = 0; k < b->nwin; k++) if (off >= win[2 * k] && off < win[2 * k + 1]) return 0;
+    if (b->ncold && off >= cold[0]) return 0;
+    // the instruction whose code starts here (the last one: an instruction without code has no effect)
+    int i = -1;
+    for (uint32_t k = 0; k < b->ninsn && b->ioff[k] <= off; k++) if (b->ioff[k] == off) i = (int)k;
+    if (i < 0) return 0;
+    const uint8_t *fl = (const uint8_t *)(cold + 2 * b->ncold);
+    if (fl[i] == FL_LOST) return 0;
+    CPU *c = (CPU *)ss->__rbx;
+    for (int r = 0; r < 32; r++) if (b->rmap[r] >= 0) {
+        uint64_t v = *ss_reg(ss, b->rmap[r]);
+        if (r == 31) c->sp = v; else c->x[r] = v;
+    }
+    for (int r = 0; r < 32; r++) if (b->vmap[r] >= 0) memcpy(&c->vr[r], (&uc->uc_mcontext->__fs.__fpu_xmm0) + b->vmap[r], 16);
+    if (fl[i] != FL_STRUCT) {                                // NZCV in the host flags (see cc_host)
+        uint64_t f = ss->__rflags;
+        int cf = f & 1, zf = (f >> 6) & 1, sf = (f >> 7) & 1, of = (f >> 11) & 1;
+        if (fl[i] == HF_FCMP) { c->n = cf; c->z = zf; c->c = !cf; c->v = 0; }
+        else { c->n = sf; c->z = zf; c->c = fl[i] == HF_SUB ? !cf : cf; c->v = of; }
+    }
+    *cp = c; *pcp = b->pc + 4ull * (uint64_t)i;
+    return 1;
 }

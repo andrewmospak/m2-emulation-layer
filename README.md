@@ -177,13 +177,28 @@ libc++ is used.
     of the instruction that was running (a per-block offset table), so guest
     signal handlers see the same context as with the interpreter. For a
     faulting load or store, the guest's signal context reports the pc of that
-    instruction, as on real hardware. An asynchronous signal reports the
-    general and V registers and the pc exactly at an instruction boundary,
-    except that the destinations of the instruction in progress can each
-    show its old or its new value (also with the interpreter), and NZCV is
-    reported as of the last flag-setting instruction the block stored (the
-    JIT keeps flags in host flags across a block; with the interpreter it is
-    exact). `tests/jit/sigctx.c` checks this.
+    instruction, as on real hardware.
+  - Asynchronous signals (`pthread_kill`, `kill`, timers, `raise`, BRK) behave
+    as on Darwin arm64: the guest handler sees the exact state at an
+    instruction boundary (all registers, sp, pc, NZCV, V registers,
+    FPSR/FPCR), and every change it makes to its ucontext takes effect when
+    it returns, a new pc included (.NET's garbage collector suspends threads
+    this way and updates the registers of the interrupted context). A signal
+    that lands exactly on a boundary of translated code is delivered at once;
+    one that lands elsewhere waits, with the other asynchronous signals
+    blocked, for the next boundary: the interpreter and the dispatcher check
+    for it between instructions, block entry and helper calls leave
+    translated code for it, and translated code in between is single-stepped
+    (EFLAGS.TF) to a boundary. A handler's changes are written to the CPU
+    struct and the engine resumes from there. A signal arriving during a host
+    (native) call is delivered at once with pc in native code, and changes to
+    the context are not applied there (blocking calls still return EINTR).
+    Handlers for faults (SIGSEGV, SIGBUS) run with their sa_mask applied; a
+    signal waiting for a boundary when a fault happens goes back to the
+    kernel, pending, and runs once the guest's mask allows it. A signal that
+    reaches a thread after its CPU was freed at thread exit is dropped. See
+    "Guest signal handlers" in `src/bridge.c`; `tests/async_ctx.c` and
+    `tests/jit/sigctx.c` check this.
   - `A64RUN_NOJIT=1` (or `A64RUN_TRACE`) runs the plain interpreter;
     `A64RUN_JIT_STATS=1` (or `A64RUN_JITSTATS=1`) prints block and helper
     counts at exit, with the 40 most executed instruction classes that went
@@ -493,6 +508,17 @@ native libraries. See `tests/perf/BASELINE.md` for details and history.
 - `tests/jit_signals.c`: a fault inside a hot translated loop and a timer
   signal arriving in a tight translated loop must both report the
   interpreter's pc and registers to the guest handler.
+- `tests/async_ctx.c` (also under `A64RUN_NOJIT=1`): handlers of asynchronous
+  signals read and edit x, fp, lr, sp, pc, NZCV and V registers of hot loops
+  (with loads and stores, SIMD, FP slow paths, helper instructions, chained
+  blocks), redirect pc to a stub that returns to the interrupted pc, read
+  NZCV right after ADDS/SUBS/FCMP, under a signal storm on many threads; and
+  signal masks, nesting, SA_NODEFER, SA_RESETHAND, siglongjmp and EINTR.
+  Also regressions: FPCR set by the guest or the handler survives a context
+  edit, a loop whose NZCV is never read still gets its signals, two signals
+  close together leave the mask as it was, async signals racing with NULL
+  faults that the SIGSEGV handler redirects, and fork under SIGCHLD and a
+  timer. `ASYNC_CTX_ONLY=n` runs only section n (9-13).
 - `tests/jit/` (part of `make check`): system-level JIT regression tests, each
   run under the JIT and the interpreter; both must succeed and, where the
   output is deterministic, print the same thing. Signals landing in block

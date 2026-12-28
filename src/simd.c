@@ -101,6 +101,23 @@ static void fp_sync_slow(CPU *c) {
 static inline void fp_sync(CPU *c) { if (__builtin_expect((c->fpcr & FPCR_HOST) | fpcr_touched, 0)) fp_sync_slow(c); }
 // Called by the bridge before native code runs, so native math sees the guest's FPCR.
 void a64_fp_sync(CPU *c) { fp_sync(c); }
+void a64_fp_save(A64FpSave *s) {
+    s->mx = _mm_getcsr(); __asm__ volatile("fnstcw %0" : "=m"(s->cw)); s->applied = fpcr_applied;
+}
+void a64_fp_restore(const A64FpSave *s) {
+    _mm_setcsr(s->mx & ~MX_FLAGS); __asm__ volatile("fnclex; fldcw %0" : : "m"(s->cw)); fpcr_applied = s->applied;
+}
+// After a longjmp back into a level (a signal handler redirected it): _longjmp restored the MXCSR
+// and x87 control word saved at its _setjmp, which need not match fpcr_applied any more. Drop the
+// host flags (they belong to that older state) and apply c->fpcr again; FPSR becomes fpsr.
+void a64_fp_resume(CPU *c, uint32_t fpsr) {
+    _mm_setcsr(_mm_getcsr() & ~MX_FLAGS); __asm__ volatile("fnclex");
+    fpcr_applied = ~0u;            // matches no FPCR: fp_sync_slow applies c->fpcr in full
+    if (fpcr_touched || (c->fpcr & FPCR_HOST)) fp_sync_slow(c);
+    else fpcr_applied = 0;         // no FPCR was ever applied: the host state is the default one
+    _mm_setcsr(_mm_getcsr() & ~MX_FLAGS); __asm__ volatile("fnclex");
+    c->fpsr = fpsr;
+}
 // FPSR as `mrs fpsr` reads it, with every pending host flag folded in.
 uint32_t a64_fpsr_get(CPU *c) { fp_sync(c); fpsr_fold(c); return c->fpsr; }
 // FPSR of this thread as it was when a signal interrupted it, from the MXCSR and x87 status word the

@@ -28,6 +28,10 @@ typedef struct CPU {
     uint32_t svcr;
     uint64_t tpidr2;
     vreg_t za[16];
+    // Nonzero while an asynchronous signal waits for this thread to reach an instruction boundary
+    // (bridge.c, "Asynchronous signals"): the interpreter loops, the JIT dispatcher, block entry
+    // and the JIT's helper calls test it.
+    volatile uint32_t pend;
 } CPU;
 
 // Address the guest "returns" to when a host->guest call finishes.
@@ -58,6 +62,16 @@ void jit_invalidate(uint64_t lo, uint64_t hi);// drop translations of guest code
 // block keeps in host registers. fault: the signal is a fault of the instruction itself. Returns
 // the CPU it fixed, or NULL if the context's rip is not in a translated block.
 CPU *jit_fix_pc(void *uc, int fault);
+// The same for an asynchronous signal, without changing anything unless the interruption point is
+// exact. Returns -1 if the context's rip is not in the code cache; 0 if it is but not at an
+// instruction boundary where the guest state can be recovered exactly (inside an instruction's
+// code, a helper call, a slow path, an exit stub, or where NZCV is not known); 1 at such a
+// boundary: *cp is the CPU, whose struct now holds every guest register (the cached ones copied
+// from the context, NZCV too), and *pc the guest pc of the next instruction.
+int jit_precise(void *uc, CPU **cp, uint64_t *pc);
+int jit_in_cache(uint64_t rip);               // rip lies in the JIT's code cache
+int jit_flags_dead(uint64_t pc);              // NZCV is provably overwritten before it is read from pc on
+int jit_sets_flags(uint64_t pc);              // the instruction at pc sets all of NZCV without reading it
 
 void a64_fatal_insn(CPU *c, uint32_t insn, uint64_t pc, const char *what);
 
@@ -143,7 +157,8 @@ extern const int g_ncsigs;
 
 // Per-thread bridge state, in one TLS block (on macOS every __thread variable costs a call to
 // reach): the running CPU, the host->guest nesting levels and their spare CPU structs.
-typedef struct A64Tls { CPU *cpu; struct Level *level; int depth; struct NestTab *ntab; } A64Tls;
+// sigp: an asynchronous signal waits for delivery (bridge.c, "Asynchronous signals").
+typedef struct A64Tls { CPU *cpu; struct Level *level; int depth; struct NestTab *ntab; volatile int sigp; } A64Tls;
 extern __thread A64Tls a64_tls;
 #define cur_cpu (a64_tls.cpu)
 void bridge_init(void);
@@ -160,6 +175,12 @@ void a64_fp_sync(CPU *c);                     // apply guest FPCR rounding/FZ to
 uint32_t a64_fpsr_get(CPU *c);                // FPSR with the pending host exception flags folded in
 void a64_fpsr_set(CPU *c, uint32_t v);        // set FPSR, dropping the pending host flags
 uint32_t a64_fpsr_at(CPU *c, uint32_t mxcsr, uint32_t x87sw); // FPSR from a host signal context's FP state
+// The host FP control state (MXCSR, x87 control word, the FPCR it was set up for), saved around a
+// guest signal handler run outside a host signal context: restoring it drops the handler's flags.
+typedef struct { uint32_t mx, applied; uint16_t cw; } A64FpSave;
+void a64_fp_save(A64FpSave *s);
+void a64_fp_restore(const A64FpSave *s);
+void a64_fp_resume(CPU *c, uint32_t fpsr);   // re-apply c->fpcr after a longjmp into a level; FPSR = fpsr
 uint64_t guest_symbol(const char *mangled);   // export of any loaded guest image ("_foo")
 uint64_t guest_symbol_global(const char *mangled);   // the same, skipping images dlopened RTLD_LOCAL
 void a64_hostcall_safe(void *fn, HostCtx *ctx); // a64_hostcall that catches native ObjC/C++ exceptions
@@ -241,4 +262,8 @@ const char *guest_symbol_at(uint64_t a, uint64_t *start); // nearest symbol at o
 int guest_fn_is_async(uint64_t g);
 int a64_is_host_va(uint64_t p);      // an x86_64 va_list built by the native Swift runtime (withVaList)?   // target of a Swift async function pointer (swifttailcc)?
 void swift_register_image(Image *im);
-int bridge_fault(int sig, void *info, void *uc);   // 1 if a host signal was a native jump into guest code (handled)
+int bridge_fault(int sig, void *info, void *uc);
+// An asynchronous signal waits (c->pend): run its guest handler now if c is at a point where its
+// context is exact. 1: delivered (the guest state, pc included, may have changed); 0: nothing
+// waits; -1: not yet (NZCV may be stale here: interpret on, instruction by instruction).
+int a64_sig_deliver(CPU *c);   // 1 if a host signal was a native jump into guest code (handled)
