@@ -1614,9 +1614,34 @@ static int exec_sha_2reg(CPU *c, uint32_t in) { // SHA1H, SHA1SU1, SHA256SU0
     return 0;
 }
 
-static int exec_sha3(CPU *c, uint32_t in) { // EOR3, BCAX, RAX1, XAR
+#define SIG512_0(x) (ror64(x, 28) ^ ror64(x, 34) ^ ror64(x, 39))
+#define SIG512_1(x) (ror64(x, 14) ^ ror64(x, 18) ^ ror64(x, 41))
+static int exec_sha3(CPU *c, uint32_t in) { // EOR3, BCAX, RAX1, XAR, SHA512H/H2/SU0/SU1
     int Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16), Ra = BITS(in, 14, 10);
-    vreg_t n = c->vr[Rn], m = c->vr[Rm], r;
+    vreg_t n = c->vr[Rn], m = c->vr[Rm], w = c->vr[Rd], r;
+    // SHA512 (FEAT_SHA512), as the Arm ARM's pseudocode: lanes d[0] = bits 63:0, d[1] = 127:64
+    if ((in & 0xffe0fc00) == 0xce608000) {                    // SHA512H Qd, Qn, Vm.2D
+        uint64_t t = (m.d[1] & n.d[0]) ^ (~m.d[1] & n.d[1]);
+        r.d[1] = t + SIG512_1(m.d[1]) + w.d[1];
+        uint64_t u = r.d[1] + m.d[0];
+        r.d[0] = ((u & m.d[1]) ^ (~u & n.d[0])) + SIG512_1(u) + w.d[0];
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xffe0fc00) == 0xce608400) {                    // SHA512H2 Qd, Qn, Vm.2D
+        uint64_t t = (n.d[0] & m.d[1]) ^ (n.d[0] & m.d[0]) ^ (m.d[1] & m.d[0]);
+        r.d[1] = t + SIG512_0(m.d[0]) + w.d[1];
+        r.d[0] = ((r.d[1] & m.d[0]) ^ (r.d[1] & m.d[1]) ^ (m.d[1] & m.d[0])) + SIG512_0(r.d[1]) + w.d[0];
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xffe0fc00) == 0xce608800) {                    // SHA512SU1 Vd.2D, Vn.2D, Vm.2D
+        for (int i = 0; i < 2; i++) r.d[i] = w.d[i] + (ror64(n.d[i], 19) ^ ror64(n.d[i], 61) ^ (n.d[i] >> 6)) + m.d[i];
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xfffffc00) == 0xcec08000) {                    // SHA512SU0 Vd.2D, Vn.2D
+        r.d[0] = w.d[0] + (ror64(w.d[1], 1) ^ ror64(w.d[1], 8) ^ (w.d[1] >> 7));
+        r.d[1] = w.d[1] + (ror64(n.d[0], 1) ^ ror64(n.d[0], 8) ^ (n.d[0] >> 7));
+        c->vr[Rd] = r; return 1;
+    }
     if ((in & 0xffe08000) == 0xce000000 || (in & 0xffe08000) == 0xce200000) {
         vreg_t a = c->vr[Ra];
         for (int i = 0; i < 2; i++) r.d[i] = BIT(in, 21) ? n.d[i] ^ (m.d[i] & ~a.d[i]) : n.d[i] ^ m.d[i] ^ a.d[i];
