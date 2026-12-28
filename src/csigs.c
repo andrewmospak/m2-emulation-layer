@@ -11,6 +11,9 @@ const struct CSig g_csigs[] = {
 #if __has_include("hostsigs.inc")
 #include "hostsigs.inc"
 #endif
+#if __has_include("glsigs.inc")
+#include "glsigs.inc"
+#endif
     {NULL, NULL, 0}
 };
 const int g_ncsigs = sizeof g_csigs / sizeof *g_csigs - 1;

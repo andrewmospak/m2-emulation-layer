@@ -9,14 +9,16 @@ TESTS    = $(patsubst tests/%.c,build/tests/%,$(wildcard tests/*.c)) \
 
 all: build/a64run
 
-build/a64run: $(SRC) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc)
+build/a64run: $(SRC) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc src/glsigs.inc)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
 # Test programs are cross-compiled for arm64 (Apple silicon).
 build/tests/%: tests/%.c
 	@mkdir -p build/tests
-	clang -arch arm64 -O2 -o $@ $< -lm
+	clang -arch arm64 -O2 -o $@ $< -lm $(TLIBS)
+
+build/tests/gl_args: TLIBS = -framework OpenGL
 
 build/tests/%: tests/%.cpp
 	@mkdir -p build/tests
@@ -40,7 +42,7 @@ perf: build/a64run
 	@./tests/perf/run.sh $(PERF)
 
 # Differential fuzzer: interpreter (g_nojit=1) against the normal engine (g_nojit=0)
-build/jitfuzz: tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc)
+build/jitfuzz: tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) src/a64.h $(wildcard src/csigs.inc src/hostsigs.inc src/csimple.inc src/glsigs.inc)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ tests/jitfuzz/jitfuzz.c $(filter-out src/main.c,$(SRC)) $(LDLIBS)
 
