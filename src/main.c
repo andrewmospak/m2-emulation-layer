@@ -129,6 +129,30 @@ static const char *resolve_target(const char *arg, char *out, size_t outlen) {
     return out;
 }
 
+// ~/.a64run/env: settings for apps started from Finder or by another program, which inherit
+// no terminal environment. One NAME=value per line; # starts a comment. Only A64RUN_* names are
+// taken, and a variable already in the environment wins.
+static void load_env_file(void) {
+    const char *home = getenv("HOME");
+    if (!home || !*home || getenv("A64RUN_NO_ENV_FILE")) return;
+    char p[PATH_MAX], line[1024];
+    if (snprintf(p, sizeof p, "%s/.a64run/env", home) >= (int)sizeof p) return;
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line; while (*s == ' ' || *s == '\t') s++;
+        if (*s == '#' || strncmp(s, "A64RUN_", 7)) continue;
+        s[strcspn(s, "\r\n")] = 0;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *e = eq; while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+        setenv(s, v, 0);
+    }
+    fclose(f);
+}
+
 int main(int argc, char **argv, char **envp) {
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
         fprintf(stderr,
@@ -137,9 +161,11 @@ int main(int argc, char **argv, char **envp) {
                 "  A64RUN_TRACE=1  trace every guest instruction (very slow)\n"
                 "  A64RUN_NOJIT=1  use only the plain interpreter\n"
                 "  A64RUN_HOSTLIBS=0  emulate app-bundled libraries even when a native build exists\n"
-                "  A64RUN_JDK_DIR  where to look for native x86_64 Java homes (default ~/.a64run/jdk)\n");
+                "  A64RUN_JDK_DIR  where to look for native x86_64 Java homes (default ~/.a64run/jdk)\n"
+                "Settings can also go in ~/.a64run/env, one A64RUN_NAME=value per line.\n");
         return 2;
     }
+    load_env_file();
     g_log_calls = getenv("A64RUN_LOG") ? (atoi(getenv("A64RUN_LOG")) > 2 ? 3 : atoi(getenv("A64RUN_LOG")) > 1 ? 2 : 1) : 0;
     g_trace = getenv("A64RUN_TRACE") != NULL;
     const char *nj = getenv("A64RUN_NOJIT");
