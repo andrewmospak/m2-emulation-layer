@@ -28,6 +28,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <libkern/OSByteOrder.h>
+#include <CoreFoundation/CoreFoundation.h>
 
 static char g_self_exe[PATH_MAX];
 
@@ -184,12 +185,15 @@ static __thread int g_force;
 typedef struct { const char *path; char *const *argv, *const *envp; char **mem[2]; char *rel; char pathbuf[PATH_MAX]; } Exec;
 
 static size_t vlen(char *const *v) { size_t n = 0; if (v) while (v[n]) n++; return n; }
+static int is_open_tool(const char *path);
+static int rewrite_open(Exec *x, char *const *argv, char *const *envp);
 
 // Decide how to start path (already resolved; NULL argv/envp allowed as in libc).
 // Returns 1 if x was rewritten (x->path/argv/envp), 0 to leave the call alone.
 static int rewrite(Exec *x, const char *path, char *const *argv, char *const *envp) {
     x->mem[0] = x->mem[1] = NULL; x->rel = NULL;
     if (!path) return 0;
+    if (!g_force && is_open_tool(path)) return rewrite_open(x, argv, envp);
     if (!g_force && (!is_exec_file(path) || bin_kind(path) != BIN_ARM64_ONLY)) return 0;
     if (!g_force && native_jdk_tool(path, x->pathbuf, sizeof x->pathbuf)) {
         if (g_log_calls) fprintf(stderr, "a64run: exec %s -> native %s\n", path, x->pathbuf);
@@ -215,6 +219,106 @@ static int rewrite(Exec *x, const char *path, char *const *argv, char *const *en
     x->pathbuf[0] = 0;
     if (g_log_calls) fprintf(stderr, "a64run: exec %s (arm64) under %s\n", path, g_self_exe);
     return 1;
+}
+
+// ---------------------------------------------------------------- /usr/bin/open
+// "open [-W] [-n] [-g] [-j] [-F] [--env V=X] [--stdin/--stdout/--stderr P] [-a] X.app [--args ...]"
+// hands the app to LaunchServices, which refuses an arm64-only app ("incorrect executable
+// format"). When the app's executable is arm64-only, start it under a64run instead:
+// directly with -W (open then waits for the app, so the caller sees its exit status),
+// otherwise in the background through /bin/sh, as open returns at once.
+static int app_executable(const char *app, char *out, size_t outlen) {
+    struct stat st; char real[PATH_MAX];
+    if (stat(app, &st) != 0 || !S_ISDIR(st.st_mode) || !realpath(app, real)) return 0;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)real, (CFIndex)strlen(real), true);
+    if (!url) return 0;
+    CFBundleRef b = CFBundleCreate(NULL, url); CFRelease(url);
+    if (!b) return 0;
+    CFURLRef ex = CFBundleCopyExecutableURL(b); CFRelease(b);
+    if (!ex) return 0;
+    int ok = CFURLGetFileSystemRepresentation(ex, true, (UInt8 *)out, (CFIndex)outlen); CFRelease(ex);
+    return ok && is_exec_file(out) && bin_kind(out) == BIN_ARM64_ONLY;
+}
+
+static const char *find_app_by_name(const char *name, char *buf, size_t n) {
+    struct stat st0;
+    if (strchr(name, '/') || stat(name, &st0) == 0) return name;
+    const char *home = getenv("HOME");
+    const char *dirs[] = { "/Applications", "/Applications/Utilities", home ? home : NULL };
+    for (size_t i = 0; i < 3; i++) {
+        if (!dirs[i]) continue;
+        snprintf(buf, n, i == 2 ? "%s/Applications/%s%s" : "%s/%s%s", dirs[i], name,
+                 strlen(name) > 4 && !strcmp(name + strlen(name) - 4, ".app") ? "" : ".app");
+        struct stat st; if (stat(buf, &st) == 0) return buf;
+    }
+    return NULL;
+}
+
+static int is_open_tool(const char *path) {
+    char real[PATH_MAX];
+    return path && realpath(path, real) && !strcmp(real, "/usr/bin/open");
+}
+
+static int rewrite_open(Exec *x, char *const *argv, char *const *envp) {
+    size_t na = vlen(argv), ne = vlen(envp);
+    const char *app = NULL, *in = "", *outp = "", *errp = "";
+    int wait = 0; size_t args_at = na, nenv_extra = 0;
+    const char **envx = calloc(na + 1, sizeof *envx);
+    if (!envx) return 0;
+    for (size_t i = 1; i < na; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--args")) { args_at = i + 1; break; }
+        if (!strcmp(a, "-W") || !strcmp(a, "--wait-apps")) wait = 1;
+        else if (!strcmp(a, "-n") || !strcmp(a, "--new") || !strcmp(a, "-g") || !strcmp(a, "--background") ||
+                 !strcmp(a, "-j") || !strcmp(a, "--hide") || !strcmp(a, "-F") || !strcmp(a, "--fresh")) {}
+        else if ((!strcmp(a, "-a")) && i + 1 < na) { if (app) goto native; app = argv[++i]; }
+        else if (!strcmp(a, "--env") && i + 1 < na) envx[nenv_extra++] = argv[++i];
+        else if (!strcmp(a, "--stdin") && i + 1 < na) in = argv[++i];
+        else if (!strcmp(a, "--stdout") && i + 1 < na) outp = argv[++i];
+        else if (!strcmp(a, "--stderr") && i + 1 < na) errp = argv[++i];
+        else if (a[0] == '-') goto native;                         // -b, -e, -t, -f, -R, -h, -u, ...: leave to open
+        else { if (app) goto native; app = a; }                    // the app as a path; documents are not handled
+    }
+    if (!app || !g_self_exe[0]) goto native;
+    char abuf[PATH_MAX], exe[PATH_MAX];
+    const char *ap = find_app_by_name(app, abuf, sizeof abuf);
+    if (!ap || !app_executable(ap, exe, sizeof exe)) goto native;
+
+    int direct = wait && !*in && !*outp && !*errp;
+    size_t nargs = na > args_at ? na - args_at : 0;
+    char **nv = malloc((nargs + 12) * sizeof *nv), **nenv = malloc((ne + nenv_extra + 2) * sizeof *nenv);
+    if (!nv || !nenv) { free(nv); free(nenv); goto native; }
+    size_t k = 0;
+    if (!direct) {
+        nv[k++] = "/bin/sh"; nv[k++] = "-c";
+        nv[k++] = "i=$1 o=$2 e=$3 w=$4; shift 4; "
+                  "if [ \"$w\" = 1 ]; then exec <\"${i:-/dev/stdin}\" >\"${o:-/dev/stdout}\" 2>\"${e:-/dev/stderr}\" \"$@\"; fi; "
+                  "\"$@\" <\"${i:-/dev/null}\" >\"${o:-/dev/null}\" 2>\"${e:-/dev/null}\" &";
+        nv[k++] = "sh"; nv[k++] = (char *)in; nv[k++] = (char *)outp; nv[k++] = (char *)errp; nv[k++] = wait ? "1" : "0";
+    }
+    nv[k++] = g_self_exe; nv[k++] = exe;
+    for (size_t i = 0; i < nargs; i++) nv[k++] = argv[args_at + i];
+    nv[k] = NULL;
+    k = 0;
+    for (size_t i = 0; i < ne; i++) {
+        if (!strncmp(envp[i], "A64RUN_ARGV0=", 13)) continue;
+        int over = 0;                                              // --env wins over an inherited value
+        for (size_t j = 0; j < nenv_extra && !over; j++) {
+            const char *eq = strchr(envx[j], '='); size_t l = eq ? (size_t)(eq - envx[j]) : strlen(envx[j]);
+            over = !strncmp(envp[i], envx[j], l) && envp[i][l] == '=';
+        }
+        if (!over) nenv[k++] = envp[i];
+    }
+    for (size_t j = 0; j < nenv_extra; j++) if (strchr(envx[j], '=')) nenv[k++] = (char *)envx[j];
+    nenv[k] = NULL;
+    free(envx);
+    x->mem[0] = nv; x->mem[1] = nenv; x->rel = NULL; x->argv = nv; x->envp = nenv;
+    x->path = direct ? g_self_exe : "/bin/sh";
+    if (g_log_calls) fprintf(stderr, "a64run: open %s (arm64 app) -> a64run %s%s\n", ap, exe, direct ? "" : " via /bin/sh");
+    return 1;
+native:
+    free(envx);
+    return 0;
 }
 
 static int force_rewrite(Exec *x, const char *path, char *const *argv, char *const *envp) {
@@ -258,13 +362,13 @@ int a64_execv(const char *path, char *const argv[]) { return a64_execve(path, ar
 
 int a64_execvP(const char *file, const char *search, char *const argv[]) {
     char p[PATH_MAX];
-    if (path_search(file, search, p, sizeof p) && bin_kind(p) == BIN_ARM64_ONLY) return a64_execve(p, argv, *_NSGetEnviron());
+    if (path_search(file, search, p, sizeof p) && (bin_kind(p) == BIN_ARM64_ONLY || is_open_tool(p))) return a64_execve(p, argv, *_NSGetEnviron());
     return execvP(file, search, argv);
 }
 
 int a64_execvp(const char *file, char *const argv[]) {
     char p[PATH_MAX];
-    if (path_search(file, NULL, p, sizeof p) && bin_kind(p) == BIN_ARM64_ONLY) return a64_execve(p, argv, *_NSGetEnviron());
+    if (path_search(file, NULL, p, sizeof p) && (bin_kind(p) == BIN_ARM64_ONLY || is_open_tool(p))) return a64_execve(p, argv, *_NSGetEnviron());
     return execvp(file, argv);
 }
 
@@ -273,7 +377,7 @@ static int spawn_common(pid_t *pid, const char *file, int search, const posix_sp
     char p[PATH_MAX];
     const char *path = file;
     if (search) {
-        if (!path_search(file, NULL, p, sizeof p) || bin_kind(p) != BIN_ARM64_ONLY)
+        if (!path_search(file, NULL, p, sizeof p) || (bin_kind(p) != BIN_ARM64_ONLY && !is_open_tool(p)))
             return posix_spawnp(pid, file, fa, attr, argv, envp);
         path = p;
     }

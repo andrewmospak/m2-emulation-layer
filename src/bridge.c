@@ -189,10 +189,10 @@ static __attribute__((noinline)) void level_run(A64Tls *T, CPU *g, uint64_t fn, 
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     T->cpu = g;
     T->level = &lv;
-    if (_setjmp(lv.jb)) {      // a guest longjmp from a deeper level landed here
-        T->cpu = g; T->level = &lv; T->depth = depth + 1;
-        apply_longjmp(g, lv.lj, lv.ljval);
-        g->pc = g->x[30];
+    int jr = _setjmp(lv.jb);
+    if (jr) {                  // a guest longjmp from a deeper level landed here (1), or a guest fault
+        T->cpu = g; T->level = &lv; T->depth = depth + 1;   // handler redirected this level (2)
+        if (jr != 2) { apply_longjmp(g, lv.lj, lv.ljval); g->pc = g->x[30]; }
     }
     cpu_run(g);
     T->level = lv.prev;
@@ -1319,9 +1319,15 @@ static uint64_t handler_to_guest(uint64_t h) {
 // Guest signal handlers are installed natively as sig_dispatch, which runs the guest
 // handler with the guest's own alternate signal stack (sigaltstack is emulated per
 // thread, so the host keeps its own) and an arm64 ucontext built from the guest CPU.
-// Writes the handler makes to that context are not applied: the signal can arrive in
-// the middle of an emulated instruction. (Go's async preemption therefore never
-// injects a call, which it tolerates; cooperative preemption still works.)
+// Writes the handler makes to that context are applied only for a synchronous fault of
+// a guest load or store (the faulting instruction is known exactly and has not
+// completed): runtimes such as .NET turn such a fault into an exception by pointing
+// the context at their throw helper. Execution then resumes at the new pc: the host
+// context is sent to a64_resume_level, which leaves the interrupted engine code after
+// sigreturn (so the kernel restores the signal mask and stack state). For other signals
+// the writes are not applied: the signal can arrive in the middle of an emulated
+// instruction. (Go's async preemption therefore never injects a call, which it
+// tolerates; cooperative preemption still works.)
 typedef struct {                       // Darwin _STRUCT_MCONTEXT64 (arm64)
     uint64_t far; uint32_t esr, exc;
     uint64_t x[29], fp, lr, sp, pc; uint32_t cpsr, pad;
@@ -1330,6 +1336,9 @@ typedef struct {                       // Darwin _STRUCT_MCONTEXT64 (arm64)
 static uint64_t g_sig_guest[NSIG]; static int g_sig_flags[NSIG];
 static __thread stack_t g_altstack = { 0, 0, SS_DISABLE };
 static __thread int g_on_altstack;
+static __attribute__((noreturn, used)) void a64_resume_level(void) {
+    _longjmp(a64_tls.level->jb, 2);
+}
 static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     int saved_errno = errno;
     uint64_t gh = (sig > 0 && sig < NSIG) ? g_sig_guest[sig] : 0;
@@ -1344,6 +1353,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
         jit_fix_pc(huc,
                    sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP);
     struct { ucontext_t uc; A64Mcontext mc; } f;
+    int sync_fault = 0;
     memset(&f, 0, sizeof f);
     if (huc) f.uc = *huc;
     f.uc.uc_mcsize = sizeof(A64Mcontext); f.uc.uc_mcontext = (void *)&f.mc;
@@ -1355,7 +1365,7 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
     if ((sig == SIGSEGV || sig == SIGBUS) && info && info->si_code != SI_USER && is_guest_text(c->pc) &&
         is_guest_text(c->pc - 4)) {
         uint32_t op = (*(const uint32_t *)(c->pc - 4) >> 25) & 0xf;
-        if (op == 0x4 || op == 0x6 || op == 0xc || op == 0xe) f.mc.pc = c->pc - 4;
+        if (op == 0x4 || op == 0x6 || op == 0xc || op == 0xe) { f.mc.pc = c->pc - 4; sync_fault = 1; }
     }
     f.mc.cpsr = ((uint32_t)c->n << 31) | ((uint32_t)c->z << 30) | ((uint32_t)c->c << 29) | ((uint32_t)c->v << 28);
     for (int i = 0; i < 32; i++) f.mc.v[i] = c->vr[i];
@@ -1374,10 +1384,28 @@ static void sig_dispatch(int sig, siginfo_t *info, void *uc_) {
         c->sp = ((uint64_t)g_altstack.ss_sp + g_altstack.ss_size) & ~15ull;
         g_on_altstack = 1;
     } else if (g_on_altstack) f.uc.uc_onstack = 1;
+    A64Mcontext given = f.mc;
     GuestArgs a; memset(&a, 0, sizeof a);
     a.i[0] = (uint64_t)sig; a.i[1] = (uint64_t)info; a.i[2] = (uint64_t)&f.uc;
     guest_invoke(c, gh, &a);
     if (use_alt) g_on_altstack = 0;
+    A64Tls *T = &a64_tls;
+    if (sync_fault && huc && huc->uc_mcontext && T->level && T->level->c == c && T->cpu == c &&
+        (memcmp(given.x, f.mc.x, sizeof given.x) || given.fp != f.mc.fp || given.lr != f.mc.lr ||
+         given.sp != f.mc.sp || given.pc != f.mc.pc || given.cpsr != f.mc.cpsr ||
+         memcmp(given.v, f.mc.v, sizeof given.v) || given.fpcr != f.mc.fpcr)) {
+        for (int i = 0; i < 29; i++) c->x[i] = f.mc.x[i];
+        c->x[29] = f.mc.fp; c->x[30] = f.mc.lr; c->sp = f.mc.sp; c->pc = f.mc.pc;
+        c->n = f.mc.cpsr >> 31 & 1; c->z = f.mc.cpsr >> 30 & 1; c->c = f.mc.cpsr >> 29 & 1; c->v = f.mc.cpsr >> 28 & 1;
+        for (int i = 0; i < 32; i++) c->vr[i] = f.mc.v[i];
+        c->fpcr = f.mc.fpcr; c->fpsr = fpsr_saved; c->excl_addr = 0; c->excl_size = 0;
+        if (g_log_calls) fprintf(stderr, "a64run: signal %d handler redirected the guest to pc=0x%llx\n", sig, (unsigned long long)c->pc);
+        uint64_t rsp = huc->uc_mcontext->__ss.__rsp;
+        huc->uc_mcontext->__ss.__rsp = ((rsp - 512) & ~15ull) - 8;   // below the red zone, as after a call
+        huc->uc_mcontext->__ss.__rip = (uint64_t)a64_resume_level;
+        errno = saved_errno;
+        return;
+    }
     c->sp = sp_saved;
     c->pc = pc_saved;
     c->fpsr = fpsr_saved;            // sigreturn restores FPSR (the host restores its MXCSR itself)
