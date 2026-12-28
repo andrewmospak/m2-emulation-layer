@@ -1,5 +1,5 @@
 // AArch64 floating point and Advanced SIMD (NEON), with the extensions Apple cores implement:
-// FP16 arithmetic, dot product, RDM, complex numbers, AES/SHA1/SHA256 and SHA3.
+// FP16 arithmetic, dot product, RDM, complex numbers, AES/SHA1/SHA256/SHA512 and SHA3, plus SM3/SM4.
 #include "a64.h"
 #include <math.h>
 #include <string.h>
@@ -1615,6 +1615,83 @@ static int exec_sha_2reg(CPU *c, uint32_t in) { // SHA1H, SHA1SU1, SHA256SU0
     return 0;
 }
 
+// SM3 and SM4 (FEAT_SM3, FEAT_SM4), from the Arm ARM pseudocode. Lanes: s[0] = bits 31:0 ... s[3] = 127:96.
+//   SM3SS1 Vd,Vn,Vm,Va:  d<127:96> = ROL(ROL(n<127:96>,12) + m<127:96> + a<127:96>, 7); d<95:0> = 0
+//   SM3TT1A/B Vd,Vn,Vm.S[i]: Wj = m.s[i]
+//       TT1 = A: d3^d2^d1 / B: (d3&d2)|(d3&d1)|(d2&d1);  SS2 = n3 ^ ROL(d3,12)
+//       TT1 = TT1 + d0 + SS2 + Wj;  result = { d1, ROL(d2,9), d3, TT1 }   (s[0]..s[3])
+//   SM3TT2A/B Vd,Vn,Vm.S[i]: TT2 = A: d3^d2^d1 / B: (d3&d2)|(~d3&d1)
+//       TT2 = TT2 + d0 + n3 + Wj;  result = { d1, ROL(d2,19), d3, P0(TT2) },  P0(x) = x^ROL(x,9)^ROL(x,17)
+//   SM3PARTW1 Vd,Vn,Vm: r<95:0> = (d^n)<95:0> ^ {ROL(m1,15), ROL(m2,15), ROL(m3,15)}  (lanes 0..2)
+//       for i = 0..3: if i == 3: r3 = (d^n)3 ^ ROL(r0,15);  ri = P1(ri),  P1(x) = x^ROL(x,15)^ROL(x,23)
+//   SM3PARTW2 Vd,Vn,Vm: t = n ^ ROL(m,7) (per lane); r = d ^ t; t2 = ROL(t0,15); r3 ^= P1(t2)
+//   SM4E Vd,Vn:  x = Vd; for k = 0..3: t = x3^x2^x1^n.s[k]; t = Sbox bytes(t);
+//       t ^= ROL(t,2)^ROL(t,10)^ROL(t,18)^ROL(t,24); x = { x1, x2, x3, t ^ x0 }
+//   SM4EKEY Vd,Vn,Vm: as SM4E starting from Vn with constants m.s[k] and t ^= ROL(t,13)^ROL(t,23)
+static const uint8_t sm4_sbox[256] = {
+    0xd6,0x90,0xe9,0xfe,0xcc,0xe1,0x3d,0xb7,0x16,0xb6,0x14,0xc2,0x28,0xfb,0x2c,0x05,
+    0x2b,0x67,0x9a,0x76,0x2a,0xbe,0x04,0xc3,0xaa,0x44,0x13,0x26,0x49,0x86,0x06,0x99,
+    0x9c,0x42,0x50,0xf4,0x91,0xef,0x98,0x7a,0x33,0x54,0x0b,0x43,0xed,0xcf,0xac,0x62,
+    0xe4,0xb3,0x1c,0xa9,0xc9,0x08,0xe8,0x95,0x80,0xdf,0x94,0xfa,0x75,0x8f,0x3f,0xa6,
+    0x47,0x07,0xa7,0xfc,0xf3,0x73,0x17,0xba,0x83,0x59,0x3c,0x19,0xe6,0x85,0x4f,0xa8,
+    0x68,0x6b,0x81,0xb2,0x71,0x64,0xda,0x8b,0xf8,0xeb,0x0f,0x4b,0x70,0x56,0x9d,0x35,
+    0x1e,0x24,0x0e,0x5e,0x63,0x58,0xd1,0xa2,0x25,0x22,0x7c,0x3b,0x01,0x21,0x78,0x87,
+    0xd4,0x00,0x46,0x57,0x9f,0xd3,0x27,0x52,0x4c,0x36,0x02,0xe7,0xa0,0xc4,0xc8,0x9e,
+    0xea,0xbf,0x8a,0xd2,0x40,0xc7,0x38,0xb5,0xa3,0xf7,0xf2,0xce,0xf9,0x61,0x15,0xa1,
+    0xe0,0xae,0x5d,0xa4,0x9b,0x34,0x1a,0x55,0xad,0x93,0x32,0x30,0xf5,0x8c,0xb1,0xe3,
+    0x1d,0xf6,0xe2,0x2e,0x82,0x66,0xca,0x60,0xc0,0x29,0x23,0xab,0x0d,0x53,0x4e,0x6f,
+    0xd5,0xdb,0x37,0x45,0xde,0xfd,0x8e,0x2f,0x03,0xff,0x6a,0x72,0x6d,0x6c,0x5b,0x51,
+    0x8d,0x1b,0xaf,0x92,0xbb,0xdd,0xbc,0x7f,0x11,0xd9,0x5c,0x41,0x1f,0x10,0x5a,0xd8,
+    0x0a,0xc1,0x31,0x88,0xa5,0xcd,0x7b,0xbd,0x2d,0x74,0xd0,0x12,0xb8,0xe5,0xb4,0xb0,
+    0x89,0x69,0x97,0x4a,0x0c,0x96,0x77,0x7e,0x65,0xb9,0xf1,0x09,0xc5,0x6e,0xc6,0x84,
+    0x18,0xf0,0x7d,0xec,0x3a,0xdc,0x4d,0x20,0x79,0xee,0x5f,0x3e,0xd7,0xcb,0x39,0x48 };
+static inline uint32_t sm3_p1(uint32_t x) { return x ^ rol32(x, 15) ^ rol32(x, 23); }
+static int exec_sm34(CPU *c, uint32_t in) {
+    int Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16);
+    vreg_t d = c->vr[Rd], n = c->vr[Rn], m = c->vr[Rm], r;
+    if ((in & 0xffe08000) == 0xce400000) {                    // SM3SS1
+        vreg_t a = c->vr[BITS(in, 14, 10)];
+        memset(&r, 0, sizeof r);
+        r.s[3] = rol32(rol32(n.s[3], 12) + m.s[3] + a.s[3], 7);
+    } else if ((in & 0xffe0c000) == 0xce408000) {             // SM3TT1A/1B/2A/2B
+        uint32_t wj = m.s[BITS(in, 13, 12)], t;
+        int op = BITS(in, 11, 10);                            // 0 TT1A, 1 TT1B, 2 TT2A, 3 TT2B
+        if (op < 2) {
+            t = op == 0 ? d.s[3] ^ d.s[2] ^ d.s[1] : (d.s[3] & d.s[2]) | (d.s[3] & d.s[1]) | (d.s[2] & d.s[1]);
+            t += d.s[0] + (n.s[3] ^ rol32(d.s[3], 12)) + wj;
+            r.s[1] = rol32(d.s[2], 9);
+        } else {
+            t = op == 2 ? d.s[3] ^ d.s[2] ^ d.s[1] : (d.s[3] & d.s[2]) | (~d.s[3] & d.s[1]);
+            t += d.s[0] + n.s[3] + wj;
+            t = t ^ rol32(t, 9) ^ rol32(t, 17);
+            r.s[1] = rol32(d.s[2], 19);
+        }
+        r.s[0] = d.s[1]; r.s[2] = d.s[3]; r.s[3] = t;
+    } else if ((in & 0xffe0fc00) == 0xce60c000) {             // SM3PARTW1
+        for (int i = 0; i < 3; i++) r.s[i] = d.s[i] ^ n.s[i] ^ rol32(m.s[i + 1], 15);
+        for (int i = 0; i < 4; i++) {
+            if (i == 3) r.s[3] = d.s[3] ^ n.s[3] ^ rol32(r.s[0], 15);
+            r.s[i] = sm3_p1(r.s[i]);
+        }
+    } else if ((in & 0xffe0fc00) == 0xce60c400) {             // SM3PARTW2
+        uint32_t t[4];
+        for (int i = 0; i < 4; i++) { t[i] = n.s[i] ^ rol32(m.s[i], 7); r.s[i] = d.s[i] ^ t[i]; }
+        r.s[3] ^= sm3_p1(rol32(t[0], 15));
+    } else if ((in & 0xffe0fc00) == 0xce60c800 || (in & 0xfffffc00) == 0xcec08400) { // SM4EKEY, SM4E
+        int key = BIT(in, 23) == 0;
+        vreg_t x = key ? n : d, k = key ? m : n;
+        for (int i = 0; i < 4; i++) {
+            uint32_t t = x.s[3] ^ x.s[2] ^ x.s[1] ^ k.s[i], u = 0;
+            for (int b = 0; b < 4; b++) u |= (uint32_t)sm4_sbox[(t >> (8 * b)) & 0xff] << (8 * b);
+            u ^= key ? rol32(u, 13) ^ rol32(u, 23) : rol32(u, 2) ^ rol32(u, 10) ^ rol32(u, 18) ^ rol32(u, 24);
+            u ^= x.s[0];
+            x.s[0] = x.s[1]; x.s[1] = x.s[2]; x.s[2] = x.s[3]; x.s[3] = u;
+        }
+        r = x;
+    } else return 0;
+    c->vr[Rd] = r; return 1;
+}
+
 #define SIG512_0(x) (ror64(x, 28) ^ ror64(x, 34) ^ ror64(x, 39))
 #define SIG512_1(x) (ror64(x, 14) ^ ror64(x, 18) ^ ror64(x, 41))
 static int exec_sha3(CPU *c, uint32_t in) { // EOR3, BCAX, RAX1, XAR, SHA512H/H2/SU0/SU1
@@ -1643,6 +1720,7 @@ static int exec_sha3(CPU *c, uint32_t in) { // EOR3, BCAX, RAX1, XAR, SHA512H/H2
         r.d[1] = w.d[1] + (ror64(n.d[0], 1) ^ ror64(n.d[0], 8) ^ (n.d[0] >> 7));
         c->vr[Rd] = r; return 1;
     }
+    if (exec_sm34(c, in)) return 1;
     if ((in & 0xffe08000) == 0xce000000 || (in & 0xffe08000) == 0xce200000) {
         vreg_t a = c->vr[Ra];
         for (int i = 0; i < 2; i++) r.d[i] = BIT(in, 21) ? n.d[i] ^ (m.d[i] & ~a.d[i]) : n.d[i] ^ m.d[i] ^ a.d[i];
@@ -1868,3 +1946,453 @@ int exec_simd_ldst(CPU *c, uint32_t in) {
     if (post) wXSP(c, Rn, addr + (Rm == 31 ? total : rX(c, Rm)));
     return 1;
 }
+
+// ---------------------------------------------------------------- SVE, SVE2, SME, SME2
+// The vector length is 128 bits, both for SVE and for streaming SVE (VL = SVL = 128, which the
+// architecture allows). So Zn is exactly Vn (c->vr[n]), a predicate register has 16 bits (one per
+// vector byte; element e of size 8 << es is active when bit e << es is set), and the ZA array is
+// 16 vectors of 16 bytes (c->za). hw.optional.arm.FEAT_SVE/SVE2/SME/SME2 stay 0: what is here is
+// the forms the arm64 programs a64run is used with contain (behind those feature checks), not
+// the whole instruction sets. tests/sve_forms.c and tests/sme_forms.c check each one.
+// The SVE and SME saturating instructions do not set FPSR.QC (the pseudocode discards SatQ's flag).
+#define VB 16
+static inline int pact(uint16_t p, int es, int e) { return (p >> (e << es)) & 1; }
+static inline uint16_t pbit(int es, int e) { return (uint16_t)(1u << (e << es)); }
+static inline uint16_t pones(int es) { uint16_t r = 0; for (int e = 0; e < (VB >> es); e++) r |= pbit(es, e); return r; }
+// PredTest(mask, result, esize): N = the first active element of result, Z = no active element
+// of result, C = NOT(the last active element of result), V = 0
+static void pred_test(CPU *c, uint16_t mask, uint16_t res, int es) {
+    int first = 0, last = 0, any = 0, seen = 0;
+    for (int e = 0; e < (VB >> es); e++)
+        if (pact(mask, es, e)) { int b = pact(res, es, e); if (!seen) first = b; seen = 1; last = b; any |= b; }
+    c->n = first; c->z = !any; c->c = !last; c->v = 0;
+}
+// DecodePredCount(pattern, esize)
+static int pred_count(int pat, int es) {
+    int el = VB >> es;
+    switch (pat) {
+    case 0: { int n = 1; while (n * 2 <= el) n *= 2; return n; }            // POW2
+    case 1 ... 8: return pat <= el ? pat : 0;                                // VL1-VL8
+    case 9 ... 13: return (16 << (pat - 9)) <= el ? 16 << (pat - 9) : 0;     // VL16-VL256
+    case 29: return el - el % 4;                                             // MUL4
+    case 30: return el - el % 3;                                             // MUL3
+    case 31: return el;                                                      // ALL
+    }
+    return 0;
+}
+static inline uint64_t sat_s(__int128 v, int es) {               // SignedSat, no QC
+    __int128 mx = ((__int128)1 << ((8 << es) - 1)) - 1;
+    return (uint64_t)(v > mx ? mx : v < -mx - 1 ? -mx - 1 : v) & emask(es);
+}
+static inline uint64_t sat_u(__int128 v, int es) { __int128 mx = (__int128)emask(es); return (uint64_t)(v > mx ? mx : v < 0 ? 0 : v); }
+static inline uint64_t ror_es(uint64_t x, int r, int es) { int w = 8 << es; r %= w; return r ? ((x >> r) | (x << (w - r))) & emask(es) : x; }
+// tsz (tszh:tszl) of the shift/rotate-by-immediate forms: element size = highest set bit
+static inline int tsz_es(int tsz) { return tsz >= 8 ? 3 : tsz >= 4 ? 2 : tsz >= 2 ? 1 : 0; }
+
+// 00000100: integer arithmetic, logical, shifts, INDEX, ADDVL, element counts
+static int sve_int04(CPU *c, uint32_t in) {
+    int Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16), es = BITS(in, 23, 22), n = VB >> es;
+    uint16_t pg = c->p[BITS(in, 12, 10)];
+    vreg_t r, a = c->vr[Rn], b = c->vr[Rm], d = c->vr[Rd];
+    if (BIT(in, 21)) {
+        if ((in & 0xff20e000) == 0x04200000) {            // ADD, SUB, SQADD, UQADD, SQSUB, UQSUB (vectors, unpredicated)
+            int opc = BITS(in, 12, 10);
+            if (opc == 2 || opc == 3) return 0;
+            for (int e = 0; e < n; e++) {
+                uint64_t x = lane(&a, es, e), y = lane(&b, es, e), v;
+                __int128 sx = slane(&a, es, e), sy = slane(&b, es, e);
+                switch (opc) {
+                case 0: v = x + y; break;
+                case 1: v = x - y; break;
+                case 4: v = sat_s(sx + sy, es); break;
+                case 5: v = sat_u((__int128)x + y, es); break;
+                case 6: v = sat_s(sx - sy, es); break;
+                default: v = sat_u((__int128)x - y, es); break;
+                }
+                setlane(&r, es, e, v & emask(es));
+            }
+            c->vr[Rd] = r; return 1;
+        }
+        if ((in & 0xff20fc00) == 0x04203000) {            // AND, ORR (MOV), EOR, BIC (vectors, unpredicated)
+            for (int i = 0; i < 2; i++)
+                r.d[i] = es == 0 ? a.d[i] & b.d[i] : es == 1 ? a.d[i] | b.d[i] : es == 2 ? a.d[i] ^ b.d[i] : a.d[i] & ~b.d[i];
+            c->vr[Rd] = r; return 1;
+        }
+        int tsz = (BITS(in, 23, 22) << 2) | BITS(in, 20, 19), imm = (tsz << 3) | BITS(in, 18, 16);
+        if ((in & 0xff20fc00) == 0x04203400) {            // XAR Zdn, Zdn, Zm, #const: ROR(Zdn EOR Zm, 2*esize - tsz:imm3)
+            if (!tsz) return 0;
+            int e2 = tsz_es(tsz), rot = (16 << e2) - imm;
+            for (int e = 0; e < (VB >> e2); e++) setlane(&r, e2, e, ror_es(lane(&d, e2, e) ^ lane(&a, e2, e), rot, e2));
+            c->vr[Rd] = r; return 1;
+        }
+        if ((in & 0xff20f000) == 0x04209000) {            // ASR, LSR, LSL (immediate, unpredicated)
+            int opc = BITS(in, 11, 10);
+            if (!tsz || opc == 2) return 0;
+            int e2 = tsz_es(tsz), w = 8 << e2, sh = opc == 3 ? imm - w : 2 * w - imm;   // LSL 0..w-1, ASR/LSR 1..w
+            for (int e = 0; e < (VB >> e2); e++) {
+                uint64_t x = lane(&a, e2, e), v;
+                if (opc == 3) v = x << sh;
+                else if (opc == 1) v = sh >= w ? 0 : x >> sh;
+                else v = (uint64_t)(slane(&a, e2, e) >> (sh >= w ? w - 1 : sh));
+                setlane(&r, e2, e, v & emask(e2));
+            }
+            c->vr[Rd] = r; return 1;
+        }
+        if ((in & 0xff20f000) == 0x04204000) {            // INDEX Zd, base, incr: element e = base + e * incr
+            int f = BITS(in, 11, 10);
+            uint64_t base = f & 1 ? rX(c, Rn) : sext(Rn, 5), incr = f & 2 ? rX(c, Rm) : sext(Rm, 5);
+            for (int e = 0; e < n; e++) setlane(&r, es, e, (base + (uint64_t)e * incr) & emask(es));
+            c->vr[Rd] = r; return 1;
+        }
+        if ((in & 0xffa0f000) == 0x04205000) {            // ADDVL, ADDPL, ADDSVL, ADDSPL: Xd|SP = Xn|SP + imm6 * (S)VL/8 (or /64)
+            int64_t imm6 = (int64_t)sext(BITS(in, 10, 5), 6);
+            wXSP(c, Rd, rXSP(c, Rm) + (uint64_t)(imm6 * (BIT(in, 22) ? VB / 8 : VB)));
+            return 1;
+        }
+        if ((in & 0xfffff000) == 0x04bf5000) {            // RDVL, RDSVL Xd, #imm6: imm6 * (S)VL/8
+            wX(c, Rd, (uint64_t)((int64_t)sext(BITS(in, 10, 5), 6) * VB));
+            return 1;
+        }
+        if ((in & 0xff30fc00) == 0x0420e000) {            // CNTB/H/W/D Xd, pattern, MUL #imm
+            wX(c, Rd, (uint64_t)pred_count(BITS(in, 9, 5), es) * (BITS(in, 19, 16) + 1));
+            return 1;
+        }
+        if ((in & 0xff30f800) == 0x0430e000) {            // INCB/H/W/D, DECB/H/W/D Xdn, pattern, MUL #imm
+            uint64_t k = (uint64_t)pred_count(BITS(in, 9, 5), es) * (BITS(in, 19, 16) + 1);
+            wX(c, Rd, BIT(in, 10) ? rX(c, Rd) - k : rX(c, Rd) + k);
+            return 1;
+        }
+        return 0;
+    }
+    if ((in & 0xff38e000) == 0x04000000) {                // ADD, SUB, SUBR Zdn, Pg/M, Zdn, Zm (predicated)
+        int opc = BITS(in, 18, 16);
+        if (opc != 0 && opc != 1 && opc != 3) return 0;
+        r = d;
+        for (int e = 0; e < n; e++) if (pact(pg, es, e)) {
+            uint64_t x = lane(&d, es, e), y = lane(&a, es, e);
+            setlane(&r, es, e, (opc == 0 ? x + y : opc == 1 ? x - y : y - x) & emask(es));
+        }
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xff3ee000) == 0x04002000) {                // SADDV, UADDV Dd, Pg, Zn: 64-bit sum of the active elements
+        int u = BIT(in, 16);
+        if (!u && es == 3) return 0;
+        uint64_t s = 0;
+        for (int e = 0; e < n; e++) if (pact(pg, es, e)) s += u ? lane(&a, es, e) : (uint64_t)slane(&a, es, e);
+        wS(c, Rd, 3, s); return 1;
+    }
+    if ((in & 0xff38e000) == 0x0410a000) {                // SXTB/UXTB/SXTH/UXTH/SXTW/UXTW, ABS, NEG (predicated, merging)
+        int opc = BITS(in, 18, 16);
+        if (opc < 6 && (opc >> 1) >= es) return 0;        // the source must be narrower than the element
+        r = d;
+        for (int e = 0; e < n; e++) if (pact(pg, es, e)) {
+            uint64_t x = lane(&a, es, e), v;
+            if (opc < 6) { int w = 8 << (opc >> 1); v = opc & 1 ? x & ((1ull << w) - 1) : sext(x, w); }
+            else if (opc == 6) v = (int64_t)slane(&a, es, e) < 0 ? -x : x;
+            else v = -x;
+            setlane(&r, es, e, v & emask(es));
+        }
+        c->vr[Rd] = r; return 1;
+    }
+    return 0;
+}
+
+// 00000101: DUP (scalar), TBL, permutes, REVB/REVH/REVW/RBIT
+static int sve_int05(CPU *c, uint32_t in) {
+    int Rd = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16), es = BITS(in, 23, 22), n = VB >> es;
+    vreg_t r, a = c->vr[Rn], b = c->vr[Rm], d = c->vr[Rd];
+    if ((in & 0xff3ffc00) == 0x05203800) {                // DUP Zd, Wn|Xn|SP (MOV)
+        uint64_t v = rXSP(c, Rn) & emask(es);
+        for (int e = 0; e < n; e++) setlane(&r, es, e, v);
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xff20fc00) == 0x05203000) {                // TBL Zd, {Zn}, Zm: out-of-range indexes give 0
+        for (int e = 0; e < n; e++) { uint64_t i = lane(&b, es, e); setlane(&r, es, e, i < (uint64_t)n ? lane(&a, es, (int)i) : 0); }
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xff20e000) == 0x05206000) {                // ZIP1, ZIP2, UZP1, UZP2, TRN1, TRN2 (vectors)
+        int opc = BITS(in, 12, 10), h = n / 2;
+        if (opc > 5) return 0;
+        for (int e = 0; e < n; e++) {
+            uint64_t v;
+            switch (opc) {
+            case 0: case 1: v = lane(e & 1 ? &b : &a, es, (opc ? h : 0) + e / 2); break;
+            case 2: case 3: { int i = 2 * e + (opc & 1); v = i < n ? lane(&a, es, i) : lane(&b, es, i - n); break; }
+            default: v = lane(e & 1 ? &b : &a, es, (e & ~1) + (opc & 1)); break;
+            }
+            setlane(&r, es, e, v);
+        }
+        c->vr[Rd] = r; return 1;
+    }
+    if ((in & 0xff3ce000) == 0x05248000) {                // REVB, REVH, REVW, RBIT Zd, Pg/M, Zn (within each element)
+        int opc = BITS(in, 17, 16);
+        if (opc < 3 && opc >= es) return 0;
+        uint16_t pg = c->p[BITS(in, 12, 10)];
+        r = d;
+        for (int e = 0; e < n; e++) if (pact(pg, es, e)) {
+            uint64_t x = lane(&a, es, e), v = 0; int w = 8 << es;
+            if (opc == 3) { for (int i = 0; i < w; i++) v |= ((x >> i) & 1) << (w - 1 - i); }
+            else { int u = 8 << opc, k = w / u; for (int i = 0; i < k; i++) v |= ((x >> (i * u)) & emask(opc)) << ((k - 1 - i) * u); }
+            setlane(&r, es, e, v);
+        }
+        c->vr[Rd] = r; return 1;
+    }
+    return 0;
+}
+
+// 00100101: PTRUE(S), WHILELT/LE/LO/LS, predicate logical, DUP (immediate)
+static int sve_pred(CPU *c, uint32_t in) {
+    int es = BITS(in, 23, 22), Pd = BITS(in, 3, 0), n = VB >> es;
+    if ((in & 0xff3efc10) == 0x2518e000) {                // PTRUE, PTRUES Pd.T, pattern
+        int k = pred_count(BITS(in, 9, 5), es); uint16_t r = 0;
+        for (int e = 0; e < k; e++) r |= pbit(es, e);
+        c->p[Pd] = r;
+        if (BIT(in, 16)) pred_test(c, pones(es), r, es);
+        return 1;
+    }
+    if ((in & 0xff20e400) == 0x25200400) {                // WHILELT, WHILELE, WHILELO, WHILELS Pd.T, Rn, Rm
+        // for e: last = last && (op1 <(=) op2); Pd[e] = last; op1 = op1 + 1 (unbounded integers);
+        // then PredTest(all ones, Pd, esize)
+        int sf = BIT(in, 12), u = BIT(in, 11), eq = BIT(in, 4);
+        uint64_t xn = rX(c, BITS(in, 9, 5)), xm = rX(c, BITS(in, 20, 16));
+        __int128 a = sf ? (u ? (__int128)xn : (__int128)(int64_t)xn) : (u ? (__int128)(uint32_t)xn : (__int128)(int32_t)xn);
+        __int128 b = sf ? (u ? (__int128)xm : (__int128)(int64_t)xm) : (u ? (__int128)(uint32_t)xm : (__int128)(int32_t)xm);
+        uint16_t r = 0; int last = 1;
+        for (int e = 0; e < n; e++, a++) { last = last && (eq ? a <= b : a < b); if (last) r |= pbit(es, e); }
+        c->p[Pd] = r; pred_test(c, pones(es), r, es);
+        return 1;
+    }
+    if ((in & 0xff30c000) == 0x25004000) {                // AND/BIC/EOR/SEL/ORR/ORN/NOR/NAND(S) Pd.B, Pg/Z, Pn.B, Pm.B
+        int key = (BIT(in, 23) << 2) | (BIT(in, 9) << 1) | BIT(in, 4), s = BIT(in, 22);
+        uint16_t g = c->p[BITS(in, 13, 10)], x = c->p[BITS(in, 8, 5)], y = c->p[BITS(in, 19, 16)], r;
+        switch (key) {
+        case 0: r = x & y & g; break;
+        case 1: r = x & ~y & g; break;
+        case 2: r = (x ^ y) & g; break;
+        case 3: if (s) return 0; r = (x & g) | (y & ~g); break;
+        case 4: r = (x | y) & g; break;
+        case 5: r = (x | ~y) & g; break;
+        case 6: r = ~(x | y) & g; break;
+        default: r = ~(x & y) & g; break;
+        }
+        c->p[Pd] = r;
+        if (s) pred_test(c, g, r, 0);
+        return 1;
+    }
+    if ((in & 0xfffffff0) == 0x2518e400) {                // PFALSE Pd.B (flags unchanged)
+        c->p[Pd] = 0; return 1;
+    }
+    if ((in & 0xff3fc000) == 0x2538c000) {                // DUP Zd, #imm8{, LSL #8} (MOV)
+        int sh = BIT(in, 13);
+        if (sh && es == 0) return 0;
+        uint64_t v = (sext(BITS(in, 12, 5), 8) << (sh ? 8 : 0)) & emask(es);
+        vreg_t r; for (int e = 0; e < n; e++) setlane(&r, es, e, v);
+        c->vr[BITS(in, 4, 0)] = r; return 1;
+    }
+    return 0;
+}
+
+// 01000100: SDOT, UDOT (vectors and indexed, 4-way); SCLAMP, UCLAMP Zd, Zn, Zm: Zd = Min(Max(Zd, Zn), Zm)
+static int sve2_int44(CPU *c, uint32_t in) {
+    int Rd = BITS(in, 4, 0), es = BITS(in, 23, 22), n = VB >> es;
+    int vec = (in & 0xffa0f800) == 0x44800000, idx = (in & 0xffa0f800) == 0x44a00000;
+    if (vec || idx) {
+        // Zda.S += sum of 4 products of Zn.B and Zm.B (size 10), Zda.D of Zn.H and Zm.H (size 11).
+        // Indexed: Zm is Z0-Z7 (.S, index i2 = <20:19>) or Z0-Z15 (.D, index i1 = <20>); the
+        // index picks one element of each 128-bit segment of Zm.
+        int d64 = BIT(in, 22), u = BIT(in, 10), ses = d64 ? 1 : 0, des = d64 ? 3 : 2, m, sel = -1;
+        if (vec) m = BITS(in, 20, 16);
+        else if (d64) { m = BITS(in, 19, 16); sel = BIT(in, 20); }
+        else { m = BITS(in, 18, 16); sel = BITS(in, 20, 19); }
+        vreg_t a = c->vr[BITS(in, 9, 5)], b = c->vr[m], d = c->vr[Rd];
+        int ne = VB >> des;
+        for (int e = 0; e < ne; e++) {
+            uint64_t acc = lane(&d, des, e);
+            int be = sel < 0 ? e : sel;
+            for (int k = 0; k < 4; k++) {
+                int64_t x = u ? (int64_t)lane(&a, ses, 4 * e + k) : slane(&a, ses, 4 * e + k);
+                int64_t y = u ? (int64_t)lane(&b, ses, 4 * be + k) : slane(&b, ses, 4 * be + k);
+                acc += (uint64_t)(x * y);
+            }
+            setlane(&d, des, e, acc & emask(des));
+        }
+        c->vr[Rd] = d; return 1;
+    }
+    if ((in & 0xff20f800) == 0x4400c000) {
+        int u = BIT(in, 10);
+        vreg_t r, a = c->vr[BITS(in, 9, 5)], b = c->vr[BITS(in, 20, 16)], d = c->vr[Rd];
+        for (int e = 0; e < n; e++) {
+            if (u) { uint64_t x = lane(&d, es, e), lo = lane(&a, es, e), hi = lane(&b, es, e); x = x < lo ? lo : x; setlane(&r, es, e, x > hi ? hi : x); }
+            else { int64_t x = slane(&d, es, e), lo = slane(&a, es, e), hi = slane(&b, es, e); x = x < lo ? lo : x; setlane(&r, es, e, (uint64_t)(x > hi ? hi : x) & emask(es)); }
+        }
+        c->vr[Rd] = r; return 1;
+    }
+    return 0;
+}
+
+// Contiguous loads (1010010) and stores (1110010). Only active elements are accessed; inactive
+// elements of a loaded register are zero. Each element is one access of its memory size.
+static inline uint64_t sve_ldm(uint64_t a, int msz) { uint64_t v = 0; memcpy(&v, (void *)a, 1u << msz); return v; }
+static inline void sve_stm(uint64_t a, int msz, uint64_t v) { memcpy((void *)a, &v, 1u << msz); }
+// LD1* dtype: memory size, element size, signed
+static const uint8_t ld1_dtype[16][3] = {
+    {0,0,0}, {0,1,0}, {0,2,0}, {0,3,0}, {2,3,1}, {1,1,0}, {1,2,0}, {1,3,0},
+    {1,3,1}, {1,2,1}, {2,2,0}, {2,3,0}, {0,3,1}, {0,2,1}, {0,1,1}, {3,3,0} };
+static int sve_ldst(CPU *c, uint32_t in) {
+    int Zt = BITS(in, 4, 0), Rn = BITS(in, 9, 5), Rm = BITS(in, 20, 16), st = BIT(in, 30);
+    uint16_t pg = c->p[BITS(in, 12, 10)];
+    uint64_t base = rXSP(c, Rn);
+    if ((in & 0xffc0a000) == (st ? 0xe5800000u : 0x85800000u) && ((in & 0x4000) || !BIT(in, 4))) {   // LDR, STR Pt|Zt, [Xn|SP{, #imm9, MUL VL}]
+        int z = BIT(in, 14), len = z ? VB : VB / 8;
+        uint64_t a = base + (uint64_t)((int64_t)sext((BITS(in, 21, 16) << 3) | BITS(in, 12, 10), 9) * len);
+        void *r = z ? (void *)&c->vr[Zt] : (void *)&c->p[Zt & 15];
+        if (st) memcpy((void *)a, r, len); else memcpy(r, (void *)a, len);
+        return 1;
+    }
+    int imm_form = (in & 0xfe10e000) == (st ? 0xe400e000u : 0xa400a000u), ss_form = (in & 0xfe00e000) == (st ? 0xe4004000u : 0xa4004000u);
+    if (imm_form || ss_form) {                            // LD1B..LD1D, LD1S*, ST1B..ST1D: [Xn|SP, #imm, MUL VL] or [Xn|SP, Xm, LSL #msz]
+        int msz, es, sgn = 0;
+        if (st) { msz = BITS(in, 24, 23); es = BITS(in, 22, 21); if (es < msz) return 0; }
+        else { const uint8_t *t = ld1_dtype[BITS(in, 24, 21)]; msz = t[0]; es = t[1]; sgn = t[2]; }
+        int n = VB >> es;
+        if (ss_form && Rm == 31) return 0;
+        uint64_t addr = imm_form ? base + (uint64_t)((int64_t)sext(BITS(in, 19, 16), 4) * (n << msz)) : base + (rX(c, Rm) << msz);
+        if (st) {
+            vreg_t z = c->vr[Zt];
+            for (int e = 0; e < n; e++) if (pact(pg, es, e)) sve_stm(addr + ((uint64_t)e << msz), msz, lane(&z, es, e));
+        } else {
+            vreg_t r; memset(&r, 0, sizeof r);
+            for (int e = 0; e < n; e++) if (pact(pg, es, e)) {
+                uint64_t v = sve_ldm(addr + ((uint64_t)e << msz), msz);
+                if (sgn) v = sext(v, 8 << msz);
+                setlane(&r, es, e, v & emask(es));
+            }
+            c->vr[Zt] = r;
+        }
+        return 1;
+    }
+    // LD2/LD3/LD4 (scalar plus immediate, scalar plus scalar): element e of register r at
+    // addr + (e * nreg + r) * mbytes; the immediate is a multiple of nreg vectors
+    if (!st && BITS(in, 22, 21) && ((in & 0xfe10e000) == 0xa400e000 || (in & 0xfe00e000) == 0xa400c000)) {
+        int es = BITS(in, 24, 23), nreg = BITS(in, 22, 21) + 1, n = VB >> es;
+        uint64_t addr;
+        if (BIT(in, 13)) addr = base + (uint64_t)((int64_t)sext(BITS(in, 19, 16), 4) * nreg * VB);
+        else { if (Rm == 31) return 0; addr = base + (rX(c, Rm) << es); }
+        vreg_t r[4]; memset(r, 0, sizeof r);
+        for (int e = 0; e < n; e++) if (pact(pg, es, e))
+            for (int k = 0; k < nreg; k++) setlane(&r[k], es, e, sve_ldm(addr + ((uint64_t)(e * nreg + k) << es), es));
+        for (int k = 0; k < nreg; k++) c->vr[(Zt + k) & 31] = r[k];
+        return 1;
+    }
+    return 0;
+}
+
+int exec_sve(CPU *c, uint32_t in) {
+    switch (in >> 24) {
+    case 0x04: return sve_int04(c, in);
+    case 0x05: return sve_int05(c, in);
+    case 0x25: return sve_pred(c, in);
+    case 0x44: return sve2_int44(c, in);
+    case 0x85: case 0xa4: case 0xa5: case 0xe4: case 0xe5: return sve_ldst(c, in);
+    }
+    return 0;
+}
+
+// SVCR writes (MSR SVCR, SMSTART, SMSTOP). Entering or leaving streaming mode resets the SVE
+// state (ResetSVEState: Z0-Z31, P0-P15 and FFR become zero, FPSR = 0x0800009f); enabling ZA
+// zeroes it (ResetSMEState).
+void a64_svcr_write(CPU *c, uint32_t v) {
+    v &= 3;
+    if ((v ^ c->svcr) & 1) {
+        memset(c->vr, 0, sizeof c->vr); memset(c->p, 0, sizeof c->p);
+        a64_fpsr_set(c, 0x0800009f);
+    }
+    if ((v & 2) && !(c->svcr & 2)) memset(c->za, 0, sizeof c->za);
+    c->svcr = v;
+}
+
+// SME/SME2 (class 0, bit 31 set). The ZA array vectors are c->za[0..15]; a tile ZAk of element
+// size 8 << es has row i at vector i * (1 << es) + k. Multi-vector "ZA.T[Wv, offs, VGx4]" forms
+// address vector (Wv + offs) MOD vstride, then + vstride for each further register, vstride =
+// 16 / 4. W8-W11 are the vector select registers.
+static int exec_sme_(CPU *c, uint32_t in) {
+    int Rv = 8 + BITS(in, 14, 13);
+    if ((in & 0xffffff00) == 0xc0080000) {                // ZERO {mask}: the ZAk.D tiles with bit k set
+        for (int k = 0; k < 8; k++) if (BIT(in, k)) for (int i = 0; i < VB / 8; i++) memset(&c->za[i * 8 + k], 0, VB);
+        return 1;
+    }
+    if ((in & 0xffdf9c10) == 0xe1000000) {                // LDR, STR ZA[Wv, imm4], [Xn|SP{, #imm4, MUL VL}]
+        int imm = BITS(in, 3, 0), vec = (int)(((uint32_t)rX(c, 12 + BITS(in, 14, 13)) + imm) % VB);
+        uint64_t a = rXSP(c, BITS(in, 9, 5)) + (uint64_t)imm * VB;
+        if (BIT(in, 21)) memcpy((void *)a, &c->za[vec], VB); else memcpy(&c->za[vec], (void *)a, VB);
+        return 1;
+    }
+    uint32_t vbase = (uint32_t)rX(c, Rv);
+    if ((in & 0xffe39c68) == 0xc1e11400) {                // SDOT, UDOT ZA.D[Wv, offs, VGx4], {Zn.H-Zn+3.H}, {Zm.H-Zm+3.H}
+        // for r = 0..3: ZA[vec] += sum over i of Zn+r.H[4e+i] * Zm+r.H[4e+i] (64-bit lanes); vec += vstride
+        int Zn = BITS(in, 9, 7) * 4, Zm = BITS(in, 20, 18) * 4, u = BIT(in, 4), vec = (int)((vbase + BITS(in, 2, 0)) % 4);
+        for (int r = 0; r < 4; r++, vec += 4) {
+            vreg_t *z = &c->za[vec]; const vreg_t *a = &c->vr[Zn + r], *b = &c->vr[Zm + r];
+            for (int e = 0; e < 2; e++) {
+                uint64_t s = z->d[e];
+                for (int i = 0; i < 4; i++) s += u ? (uint64_t)a->h[4 * e + i] * b->h[4 * e + i] : (uint64_t)((int64_t)a->sh[4 * e + i] * b->sh[4 * e + i]);
+                z->d[e] = s;
+            }
+        }
+        return 1;
+    }
+    if ((in & 0xffff9f03) == 0xc0060c00) {                // MOVA {Zd-Zd+3}, ZA[Wv, offs, VGx4] (MOV)
+        int Zd = BITS(in, 4, 2) * 4, vec = (int)((vbase + BITS(in, 7, 5)) % 4);
+        for (int r = 0; r < 4; r++, vec += 4) c->vr[Zd + r] = c->za[vec];
+        return 1;
+    }
+    int es = BITS(in, 23, 22);
+    if ((in & 0xff30ffe3) == 0xc120ab00) {                // ADD {Zdn-Zdn+3}, {Zdn-Zdn+3}, Zm
+        int Zd = BITS(in, 4, 2) * 4; vreg_t m = c->vr[BITS(in, 19, 16)];
+        for (int r = 0; r < 4; r++) for (int e = 0; e < (VB >> es); e++)
+            setlane(&c->vr[Zd + r], es, e, (lane(&c->vr[Zd + r], es, e) + lane(&m, es, e)) & emask(es));
+        return 1;
+    }
+    if ((in & 0xff3ffc61) == 0xc136e000) {                // ZIP, UZP {Zd-Zd+3}, {Zn-Zn+3}
+        // ZIP: the four vectors viewed as one sequence of 4 * n elements, out[4k + j] = Zn+j[k];
+        // UZP: Zd+j[k] = in[4k + j]. (For .D at VL 128 n is 2, fewer than the four
+        // elements per register the pseudocode's quads loop assumes; this is the same interleave.)
+        int Zd = BITS(in, 4, 2) * 4, Zn = BITS(in, 9, 7) * 4, n = VB >> es;
+        vreg_t s[4], r[4];
+        for (int j = 0; j < 4; j++) s[j] = c->vr[Zn + j];
+        for (int k = 0; k < n; k++) for (int j = 0; j < 4; j++) {
+            int o = 4 * k + j;
+            if (BIT(in, 1)) setlane(&r[j], es, k, lane(&s[o / n], es, o % n));
+            else setlane(&r[o / n], es, o % n, lane(&s[j], es, k));
+        }
+        for (int j = 0; j < 4; j++) c->vr[Zd + j] = r[j];
+        return 1;
+    }
+    if ((in & 0xff20f800) == 0xc120d800 && es && BITS(in, 6, 5) != 3) {   // SQRSHR(N), UQRSHR(N), SQRSHRU(N) Zd, {Zn-Zn+3}, #shift
+        // narrow 4 * esize source elements to esize with rounding (+ 1 << (shift-1)) and
+        // saturation; SQRSHR/... concatenate (out[r * n + e]), the N forms interleave (out[4e + r])
+        int op = BITS(in, 6, 5), il = BIT(in, 10), Zn = BITS(in, 9, 7) * 4;
+        int ses = es >= 2 ? 3 : 2, des = ses - 2, sw = 8 << ses;                 // tsize 1x: .D -> .H, 01: .S -> .B
+        int sh = 2 * sw - (int)((BITS(in, 23, 22) << 5) | BITS(in, 20, 16));
+        int n = VB >> ses; vreg_t r;
+        for (int k = 0; k < 4; k++) for (int e = 0; e < n; e++) {
+            const vreg_t *z = &c->vr[Zn + k];
+            __int128 v = op == 1 ? (__int128)lane(z, ses, e) : (__int128)slane(z, ses, e);
+            v = (v + ((__int128)1 << (sh - 1))) >> sh;
+            setlane(&r, des, il ? 4 * e + k : k * n + e, op == 0 ? sat_s(v, des) : sat_u(v, des));
+        }
+        c->vr[BITS(in, 4, 0)] = r; return 1;
+    }
+    if ((in & 0xff20fc02) == 0xc120cc00) {                // SCLAMP, UCLAMP {Zd-Zd+3}, Zn, Zm: Min(Max(Zd, Zn), Zm)
+        int Zd = BITS(in, 4, 2) * 4, u = BIT(in, 0), n = VB >> es;
+        vreg_t a = c->vr[BITS(in, 9, 5)], b = c->vr[BITS(in, 20, 16)];
+        for (int r = 0; r < 4; r++) for (int e = 0; e < n; e++) {
+            vreg_t *d = &c->vr[Zd + r];
+            if (u) { uint64_t x = lane(d, es, e), lo = lane(&a, es, e), hi = lane(&b, es, e); x = x < lo ? lo : x; setlane(d, es, e, x > hi ? hi : x); }
+            else { int64_t x = slane(d, es, e), lo = slane(&a, es, e), hi = slane(&b, es, e); x = x < lo ? lo : x; setlane(d, es, e, (uint64_t)(x > hi ? hi : x) & emask(es)); }
+        }
+        return 1;
+    }
+    return 0;
+}
+int exec_sme(CPU *c, uint32_t in) { return exec_sme_(c, in); }

@@ -43,6 +43,19 @@ static void test_machine(void) {
     CHECK(sysctlbyname("hw.ncpu", &ncpu, &n, NULL, 0) == 0 && ncpu > 0 && ncpu == sysconf(_SC_NPROCESSORS_CONF), "hw.ncpu %d", ncpu);
     int arm64 = 0; n = sizeof arm64;
     CHECK(sysctlbyname("hw.optional.arm64", &arm64, &n, NULL, 0) == 0 && arm64 == 1, "hw.optional.arm64");
+    // CPU feature flags must match what the interpreter implements: SHA512/SM3/SM4 are complete
+    // (tests/crypto_hash.c, tests/sm_crypto.c); SVE/SME are only partly implemented, so report 0
+    static const struct { const char *name; int want; } feat[] = {
+        {"hw.optional.arm.FEAT_SHA512", 1}, {"hw.optional.armv8_2_sha512", 1},
+        {"hw.optional.arm.FEAT_SM3", 1}, {"hw.optional.arm.FEAT_SM4", 1},
+        {"hw.optional.arm.FEAT_SVE", 0}, {"hw.optional.arm.FEAT_SVE2", 0},
+        {"hw.optional.arm.FEAT_SME", 0}, {"hw.optional.arm.FEAT_SME2", 0},
+    };
+    for (size_t i = 0; i < sizeof feat / sizeof *feat; i++) {
+        int v = -1; n = sizeof v;
+        int r = sysctlbyname(feat[i].name, &v, &n, NULL, 0);
+        CHECK(r == 0 && v == feat[i].want, "%s = %d (rc %d), want %d", feat[i].name, v, r, feat[i].want);
+    }
 }
 
 // CFStringGetCStringPtr and friends given a CFData (an IORegistry property that is a string

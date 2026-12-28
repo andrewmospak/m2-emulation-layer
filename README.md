@@ -99,8 +99,15 @@ libc++ is used.
   C++ library such as Noesis has hundreds of `__init_offsets` entries).
 - **CPU** (`src/cpu.c`, `src/simd.c`): an AArch64 interpreter covering the
   integer, branch, load/store, atomic (LSE and exclusives), floating-point and
-  most Advanced SIMD instructions. Guest memory is host memory, so pointers
-  pass unchanged between guest code and native code.
+  most Advanced SIMD instructions, the AES/SHA1/SHA2/SHA3/SHA512/SM3/SM4
+  crypto instructions, and the subset of SVE/SVE2 and SME/SME2 that real
+  programs use (predicated and unpredicated integer arithmetic, SDOT/UDOT,
+  WHILE*/PTRUE/PFALSE, permutes, contiguous loads and stores, SMSTART/SMSTOP,
+  ZA LDR/STR/ZERO and the multi-vector dot, shift and clamp forms) at a 128-bit
+  vector length. FEAT_SVE/SVE2/SME/SME2 are still reported as absent, since
+  the sets are not complete; P, ZA and SVCR are not saved in signal frames.
+  Guest memory is host memory, so pointers pass unchanged between guest code
+  and native code.
 - **JIT** (`src/jit.c`): by default guest code runs as x86-64 code translated
   one basic block at a time (up to 128 instructions, ending at a branch).
   - Each block is translated twice: a first pass counts how often each guest
@@ -280,7 +287,7 @@ libc++ is used.
   `sysconf(_SC_PAGESIZE)`, `vm_page_size`; anonymous `mmap` and
   `vm_allocate` memory comes 16 KB-aligned in whole pages), the arm64
   `hw.optional.*` feature keys for what the emulator implements (LSE, CRC32,
-  AES, SHA1/2/3, dot product, FP16, ...; `sysctlbyname`), and the 16-bit
+  AES, SHA1/2/3/512, SM3, SM4, dot product, FP16, ...; `sysctlbyname`), and the 16-bit
   `SSLCipherSuite` of arm64 SecureTransport. `hw.machine` (`sysctl`,
   `sysctlbyname`) and `uname()` say `arm64`, and `hw.pagesize`,
   `hw.pagesize32`, `vm.pagesize` and `CTL_HW`/`HW_PAGESIZE` say 16384; the

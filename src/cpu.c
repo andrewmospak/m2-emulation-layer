@@ -255,6 +255,11 @@ static inline __attribute__((always_inline)) void exec_system(CPU *c, uint32_t i
         }
         return;
     }
+    if ((in & 0xfffff8ff) == 0xd503407f && BITS(in, 10, 9)) { // MSR SVCRSM/SVCRZA/SVCRSMZA, #imm (SMSTART, SMSTOP); CRm<3> = 1 is unallocated
+        uint32_t m = BITS(in, 10, 9);                         // CRm<2:1>: 1 SM, 2 ZA, 3 both; CRm<0>: the value
+        a64_svcr_write(c, BIT(in, 8) ? c->svcr | m : c->svcr & ~m);
+        return;
+    }
     if ((in & 0xfff8f01f) == 0xd500401f) return;              // MSR (immediate) to PSTATE fields
     int L = BIT(in, 21), Rt = BITS(in, 4, 0);
     uint32_t key = BITS(in, 20, 5); // op0:op1:CRn:CRm:op2
@@ -275,6 +280,10 @@ static inline __attribute__((always_inline)) void exec_system(CPU *c, uint32_t i
         case SR(3, 3, 4, 4, 0): if (L) wX(c, Rt, c->fpcr); else c->fpcr = (uint32_t)rX(c, Rt); return;
         case SR(3, 3, 4, 4, 1): if (L) wX(c, Rt, a64_fpsr_get(c)); else a64_fpsr_set(c, (uint32_t)rX(c, Rt)); return;
         case SR(3, 3, 13, 0, 2): slot = &c->tpidr; break;
+        case SR(3, 3, 13, 0, 5): slot = &c->tpidr2; break;  // TPIDR2_EL0 (SME lazy ZA save)
+        case SR(3, 3, 4, 2, 2):                              // SVCR
+            if (L) wX(c, Rt, c->svcr); else a64_svcr_write(c, (uint32_t)rX(c, Rt));
+            return;
         case SR(3, 3, 13, 0, 3): (void)val; dummy = host_tsd_base(); slot = &dummy; break; // TPIDRRO_EL0: the real thread TSD
         case SR(3, 3, 14, 0, 0): dummy = cntfrq(); slot = &dummy; break;   // CNTFRQ
         case SR(3, 3, 14, 0, 1): case SR(3, 3, 14, 0, 2): // CNTPCT / CNTVCT
@@ -725,6 +734,9 @@ static inline __attribute__((always_inline)) void exec_insn(CPU *c, uint32_t in,
     case 0x4: case 0x6: case 0xc: case 0xe: exec_ldst(c, in, pc); break;
     case 0x5: case 0xd: exec_dpreg(c, in, pc); break;
     case 0x7: case 0xf: if (!exec_fp_simd(c, in)) a64_fatal_insn(c, in, pc, "unimplemented FP/SIMD instruction"); break;
+    case 0x2: if (!exec_sve(c, in)) a64_fatal_insn(c, in, pc, "unimplemented SVE instruction"); break;
+    case 0x0: if (BIT(in, 31)) { if (!exec_sme(c, in)) a64_fatal_insn(c, in, pc, "unimplemented SME instruction"); break; }
+        a64_fatal_insn(c, in, pc, "undefined instruction"); break;        // UDF and the reserved space
     default: a64_fatal_insn(c, in, pc, "undefined instruction");
     }
 }

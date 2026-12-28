@@ -22,6 +22,12 @@ typedef struct CPU {
     uint64_t stack_lo, stack_hi;
     uint64_t tsd[16];        // fake TPIDRRO_EL0 area
     uint64_t code_lo, code_hi; // __TEXT range of the image currently executing
+    // SVE and SME state (simd.c; vector length 128 bits, so Zn is vr[n]): P0-P15 (one bit per
+    // vector byte), SVCR (bit 0 PSTATE.SM, bit 1 PSTATE.ZA), TPIDR2_EL0 and the ZA array
+    uint16_t p[16];
+    uint32_t svcr;
+    uint64_t tpidr2;
+    vreg_t za[16];
 } CPU;
 
 // Address the guest "returns" to when a host->guest call finishes.
@@ -59,6 +65,9 @@ void a64_fatal_insn(CPU *c, uint32_t insn, uint64_t pc, const char *what);
 #define A64_FPCR_HOST ((1u << 24) | (3u << 22))   // FPCR.FZ and RMode, which the host MXCSR carries out
 int exec_fp_simd(CPU *c, uint32_t in);
 int exec_simd_ldst(CPU *c, uint32_t in);
+int exec_sve(CPU *c, uint32_t in);              // class 0x2 (SVE, SVE2): 0 if not implemented
+int exec_sme(CPU *c, uint32_t in);              // class 0x0 with bit 31 set (SME, SME2)
+void a64_svcr_write(CPU *c, uint32_t svcr);     // MSR SVCR / SMSTART / SMSTOP, with their side effects
 
 // ---- bridge.c
 typedef struct {

@@ -2414,17 +2414,18 @@ static void h_vm_remap(CPU *c) {
 
 // sysctlbyname: the CPU the guest asks about is the arm64 one a64run emulates. Feature keys
 // (hw.optional.*) report 1 for what the interpreter and JIT implement (LSE atomics, CRC32, AES,
-// PMULL, SHA1/SHA256/SHA3, RDM, dot product, FP16, FHM, FCMA, JSCVT, RCpc 1 and 2, FRINTTS, I8MM,
-// FlagM 1 and 2) and 0 for other arm64 features; the CPU type is arm64. Everything else is the
+// PMULL, SHA1/SHA256/SHA512/SHA3, SM3/SM4, RDM, dot product, FP16, FHM, FCMA, JSCVT, RCpc 1 and 2,
+// FRINTTS, I8MM, FlagM 1 and 2) and 0 for other arm64 features; the CPU type is arm64. Everything else is the
 // host's answer.
 static const struct { const char *name; int64_t v; } arm_sysctl[] = {
     {"hw.optional.arm64", 1}, {"hw.optional.floatingpoint", 1}, {"hw.optional.neon", 1}, {"hw.optional.neon_hpfp", 1},
     {"hw.optional.neon_fp16", 1}, {"hw.optional.AdvSIMD", 1}, {"hw.optional.AdvSIMD_HPFPCvt", 1},
     {"hw.optional.armv8_crc32", 1}, {"hw.optional.armv8_1_atomics", 1}, {"hw.optional.armv8_2_fhm", 1},
-    {"hw.optional.armv8_2_sha512", 0}, {"hw.optional.armv8_2_sha3", 1}, {"hw.optional.armv8_3_compnum", 1},
+    {"hw.optional.armv8_2_sha512", 1}, {"hw.optional.armv8_2_sha3", 1}, {"hw.optional.armv8_3_compnum", 1},
     {"hw.optional.armv8_gpi", 0}, {"hw.optional.ucnormal_mem", 1},
     {"hw.optional.arm.FEAT_AES", 1}, {"hw.optional.arm.FEAT_PMULL", 1}, {"hw.optional.arm.FEAT_SHA1", 1},
-    {"hw.optional.arm.FEAT_SHA256", 1}, {"hw.optional.arm.FEAT_SHA3", 1}, {"hw.optional.arm.FEAT_SHA512", 0},
+    {"hw.optional.arm.FEAT_SHA256", 1}, {"hw.optional.arm.FEAT_SHA3", 1}, {"hw.optional.arm.FEAT_SHA512", 1},
+    {"hw.optional.arm.FEAT_SM3", 1}, {"hw.optional.arm.FEAT_SM4", 1},
     {"hw.optional.arm.FEAT_CRC32", 1}, {"hw.optional.arm.FEAT_LSE", 1}, {"hw.optional.arm.FEAT_LSE2", 0},
     {"hw.optional.arm.FEAT_RDM", 1}, {"hw.optional.arm.FEAT_DotProd", 1}, {"hw.optional.arm.FEAT_FP16", 1},
     {"hw.optional.arm.FEAT_FHM", 1}, {"hw.optional.arm.FEAT_FCMA", 1}, {"hw.optional.arm.FEAT_JSCVT", 1},

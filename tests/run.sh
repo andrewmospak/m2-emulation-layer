@@ -21,5 +21,11 @@ if [ -x build/tests/host_edge ]; then
         if [ $rc -eq 0 ]; then pass=$((pass+1)); echo "ok    host_edge ($e)"; else fail=$((fail+1)); echo "FAIL  host_edge ($e) (exit $rc)"; echo "$out" | tail -5 | sed 's/^/      /'; fi
     done
 fi
+# Tests of instructions the JIT leaves to the interpreter run a second time on the interpreter alone
+for name in sve_forms sme_forms sm_crypto; do t=build/tests/$name
+    [ -x "$t" ] || continue
+    out=$(A64RUN_NOJIT=1 ./build/a64run "$t" 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then pass=$((pass+1)); echo "ok    $name (A64RUN_NOJIT=1)"; else fail=$((fail+1)); echo "FAIL  $name (A64RUN_NOJIT=1, exit $rc)"; echo "$out" | tail -5 | sed 's/^/      /'; fi
+done
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
