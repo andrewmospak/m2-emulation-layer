@@ -73,6 +73,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <cpuid.h>
+#include <unistd.h>
 #include <sys/ucontext.h>
 
 #define BITS(x, hi, lo) (((x) >> (lo)) & ((1ull << ((hi) - (lo) + 1)) - 1))
@@ -2543,8 +2544,29 @@ static void dump_blocks(void) {
     }
     fclose(f);
 }
+// A64RUN_JIT_STATS_LOG=file: the report goes to that file (rewritten every 10 s while the program runs,
+// for apps whose stderr is not visible) instead of stderr; it implies A64RUN_JIT_STATS
+static char *g_stats_log;
+static void report_stats_to(FILE *sf, int top);
 static void report_stats(void) {
     dump_blocks();
+    if (g_stats_log) {
+        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&mu);
+        char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", g_stats_log);
+        FILE *f = fopen(tmp, "w");
+        if (f) { report_stats_to(f, 120); fclose(f); rename(tmp, g_stats_log); }
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    report_stats_to(stderr, 40);
+}
+static void *stats_thread(void *a) {
+    (void)a;
+    for (;;) { sleep(10); report_stats(); }
+    return NULL;
+}
+static void report_stats_to(FILE *sf, int top) {
     if (g_hsites && g_nhsites) {
         uint32_t n = g_nhsites;
         uint64_t (*agg)[4] = calloc(n, sizeof *agg);   // count, key, sample in, sample pc
@@ -2558,20 +2580,20 @@ static void report_stats(void) {
             if (na > 4096) break;
         }
         qsort(agg, na, sizeof *agg, hs_cmp);
-        fprintf(stderr, "a64run jit: %llu helper calls executed at %u sites; top classes (key, sample encoding, sample pc):\n", (unsigned long long)tot, n);
-        for (uint32_t j = 0; j < na && j < 40 && agg[j][0]; j++) {
+        fprintf(sf, "a64run jit: %llu helper calls executed at %u sites; top classes (key, sample encoding, sample pc):\n", (unsigned long long)tot, n);
+        for (uint32_t j = 0; j < na && j < (uint32_t)top && agg[j][0]; j++) {
             uint64_t start = 0; const char *sym = guest_symbol_at(agg[j][3], &start);
             Image *im = image_for_addr(agg[j][3]);
-            fprintf(stderr, "  %12llu %5.1f%%  %08x  %08x  %s+0x%llx (image off 0x%llx)\n", (unsigned long long)agg[j][0], tot ? 100.0 * agg[j][0] / tot : 0.0,
+            fprintf(sf, "  %12llu %5.1f%%  %08x  %08x  %s+0x%llx (image off 0x%llx)\n", (unsigned long long)agg[j][0], tot ? 100.0 * agg[j][0] / tot : 0.0,
                     (uint32_t)agg[j][1], (uint32_t)agg[j][2], sym ? sym : "?", (unsigned long long)(agg[j][3] - start),
                     (unsigned long long)(im ? agg[j][3] - im->header : 0));
         }
         free(agg);
     }
-    fprintf(stderr, "a64run jit: %llu blocks, %llu guest instructions, %llu helper calls, %zu KiB code, %zu KiB slots\n",
+    fprintf(sf, "a64run jit: %llu blocks, %llu guest instructions, %llu helper calls, %zu KiB code, %zu KiB slots\n",
             (unsigned long long)g_ntrans, (unsigned long long)g_ninsn_tr, (unsigned long long)g_nhelper,
             (size_t)(g_code_ptr - g_code) >> 10, (size_t)((uint8_t *)g_slot_ptr - (uint8_t *)g_slots) >> 10);
-    fprintf(stderr, "a64run jit: %llu direct host call sites, %llu host thunks\n",
+    fprintf(sf, "a64run jit: %llu direct host call sites, %llu host thunks\n",
             (unsigned long long)g_ndirect_sites, (unsigned long long)g_nthunk_made);
 }
 
@@ -2627,7 +2649,8 @@ static void jit_init(void) {
     // A64RUN_JIT_CACHE_KB=n: a smaller code cache (for tests of what happens when it fills up)
     const char *ck = getenv("A64RUN_JIT_CACHE_KB");
     if (ck && atol(ck) > 0 && (uint64_t)atol(ck) < (CODE_SIZE >> 10)) g_code_end = g_code_ptr + BLOCK_ROOM + ((uint64_t)atol(ck) << 10);
-    g_stats = getenv("A64RUN_JITSTATS") != NULL || getenv("A64RUN_JIT_STATS") != NULL;
+    g_stats = getenv("A64RUN_JITSTATS") != NULL || getenv("A64RUN_JIT_STATS") != NULL || getenv("A64RUN_JIT_STATS_LOG") != NULL;
+    if (getenv("A64RUN_JIT_STATS_LOG") && *getenv("A64RUN_JIT_STATS_LOG")) g_stats_log = strdup(getenv("A64RUN_JIT_STATS_LOG"));
     g_nocache = getenv("A64RUN_JIT_NOREGS") != NULL;
     g_direct = getenv("A64RUN_JIT_NODIRECT") == NULL;
     g_thunks = getenv("A64RUN_JIT_NOTHUNKS") == NULL;
@@ -2637,6 +2660,11 @@ static void jit_init(void) {
     pthread_atfork(jit_fork_prepare, jit_fork_parent, jit_fork_child);
     if (getenv("A64RUN_JIT_DUMP")) { g_dump_path = strdup(getenv("A64RUN_JIT_DUMP")); if (!g_stats) atexit(dump_blocks); }
     if (g_stats) { g_hsites = calloc(MAX_HSITES, sizeof *g_hsites); atexit(report_stats); }
+    if (g_stats_log) {   // the thread runs no guest code: it takes no signals
+        sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old);
+        pthread_t t; if (pthread_create(&t, NULL, stats_thread, NULL) == 0) pthread_detach(t);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
     g_ok = 1;
 }
 

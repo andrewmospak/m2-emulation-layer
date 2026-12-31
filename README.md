@@ -202,7 +202,10 @@ libc++ is used.
   - `A64RUN_NOJIT=1` (or `A64RUN_TRACE`) runs the plain interpreter;
     `A64RUN_JIT_STATS=1` (or `A64RUN_JITSTATS=1`) prints block and helper
     counts at exit, with the 40 most executed instruction classes that went
-    through the interpreter (count, encoding, symbol). `A64RUN_JIT_DUMP=file`
+    through the interpreter (count, encoding, symbol).
+    `A64RUN_JIT_STATS_LOG=file` writes the same report (120 classes) to
+    that file every 10 seconds and at exit, for apps whose stderr is hidden
+    (games started by a launcher). `A64RUN_JIT_DUMP=file`
     writes every block's x86-64 code as an assembler file at exit (assemble
     with `clang -c -arch x86_64` and read with `objdump -d`).
     `A64RUN_JIT_NOREGS=1` turns the register cache off and
